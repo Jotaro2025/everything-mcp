@@ -454,6 +454,12 @@ fn handle_connection(
             let _ = stream.write_all(forbidden(&body).as_bytes());
             return Ok(());
         }
+        if req_head.expect_continue
+            && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
+                || stream.flush().is_err())
+        {
+            return Ok(());
+        }
 
         let req = match read_http_body(&mut stream, &req_head, &mut buffered, deadline) {
             Ok(r) => r,
@@ -509,6 +515,10 @@ pub struct RequestHead {
     pub mcp_name: Option<String>,
     /// 客户端是否希望复用当前 TCP 连接（HTTP/1.1 默认 true）。
     pub keep_alive: bool,
+    /// 请求体使用 `Transfer-Encoding: chunked` 分块编码。
+    pub chunked: bool,
+    /// 请求带 `Expect: 100-continue`，需在读取请求体前先回 `100 Continue`。
+    pub expect_continue: bool,
 }
 
 /// 已完整收到的请求。head 在读取前的校验阶段用过；进入分发时只需要
@@ -643,6 +653,9 @@ fn read_http_body(
     buffered: &mut Vec<u8>,
     deadline: Instant,
 ) -> std::io::Result<HttpRequest> {
+    if head.chunked {
+        return read_chunked_body(stream, buffered, deadline);
+    }
     let mut chunk = [0u8; 4096];
     // Content-Length 已在 read_http_head 里验证过 <= MAX_BODY_BYTES。
     let mut body_bytes = std::mem::take(buffered);
@@ -664,6 +677,102 @@ fn read_http_body(
     let body = String::from_utf8(body_bytes)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(HttpRequest { body })
+}
+
+fn read_crlf_line(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+    max_len: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut tmp = [0u8; 1024];
+    loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            let line = buf[..pos].to_vec();
+            buf.drain(..pos + 2);
+            return Ok(line);
+        }
+        if buf.len() > max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunk line too long",
+            ));
+        }
+        let n = read_bounded(stream, &mut tmp, deadline)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete chunked body",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn read_chunked_body(
+    stream: &mut TcpStream,
+    buffered: &mut Vec<u8>,
+    deadline: Instant,
+) -> std::io::Result<HttpRequest> {
+    let mut buf = std::mem::take(buffered);
+    let mut body_bytes = Vec::new();
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        let line = read_crlf_line(stream, &mut buf, deadline, 1024)?;
+        let line_str = std::str::from_utf8(&line)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let size_hex = line_str.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid chunk size",
+            ));
+        }
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+        if chunk_size == 0 {
+            // Consume optional trailer headers until empty CRLF line.
+            loop {
+                let trailer = read_crlf_line(stream, &mut buf, deadline, 8192)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            *buffered = buf;
+            let body = String::from_utf8(body_bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            return Ok(HttpRequest { body });
+        }
+
+        if body_bytes.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunked body too large",
+            ));
+        }
+
+        let need = chunk_size + 2;
+        while buf.len() < need {
+            let n = read_bounded(stream, &mut tmp, deadline)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "incomplete chunk data",
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if &buf[chunk_size..chunk_size + 2] != b"\r\n" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing chunk terminator",
+            ));
+        }
+        body_bytes.extend_from_slice(&buf[..chunk_size]);
+        buf.drain(..need);
+    }
 }
 
 /// 解析已读完的 HTTP 头部文本，取出请求行与关注的头部字段。
@@ -715,7 +824,7 @@ pub fn parse_header(header: &str) -> Option<RequestHead> {
         }
         let slot = match name.to_ascii_lowercase().as_str() {
             "content-length" => {
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                if head.chunked || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
                 let n = value.parse::<usize>().ok()?;
@@ -726,8 +835,19 @@ pub fn parse_header(header: &str) -> Option<RequestHead> {
                 head.content_length = n;
                 continue;
             }
-            // Chunked requests are unsupported; never interpret them as CL bodies.
-            "transfer-encoding" => return None,
+            "transfer-encoding" => {
+                if length.is_some() || head.chunked || !value.eq_ignore_ascii_case("chunked") {
+                    return None;
+                }
+                head.chunked = true;
+                continue;
+            }
+            "expect" => {
+                if value.eq_ignore_ascii_case("100-continue") {
+                    head.expect_continue = true;
+                }
+                continue;
+            }
             "connection" => {
                 if conn_seen {
                     return None;

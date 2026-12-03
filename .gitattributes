@@ -2,6 +2,18 @@
 # Set default behavior to automatically normalize line endings.
 ###############################################################################
 * text=auto
+*.rs text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.ps1 text eol=crlf
+*.c text eol=crlf
+*.h text eol=crlf
+*.rc text eol=crlf
+*.def text eol=crlf
 
 ###############################################################################
 # Set default behavior for command prompt diff.

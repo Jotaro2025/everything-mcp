@@ -725,16 +725,23 @@ pub fn read_file_tail(
     let size = raw.len() as u64;
     let (text, encoding) = decode_bytes_owned(raw);
 
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
-    let want_from = total.saturating_sub(tail_lines);
-    let mut kept: Vec<(usize, String)> = Vec::new();
+    let mut ring: std::collections::VecDeque<(usize, &str)> =
+        std::collections::VecDeque::with_capacity(tail_lines.min(256));
+    let mut total = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        total = idx + 1;
+        if ring.len() == tail_lines {
+            ring.pop_front();
+        }
+        ring.push_back((total, line));
+    }
+
+    let mut kept: Vec<(usize, String)> = Vec::with_capacity(ring.len());
     let mut used_bytes = 0usize;
     let mut clipped = 0usize;
     let mut truncated = false;
 
-    for (idx, &line) in lines[want_from..].iter().enumerate().rev() {
-        let line_no = want_from + idx + 1;
+    for (line_no, line) in ring.into_iter().rev() {
         let (piece, was_clipped) = clip_line(line);
         let formatted = if line_numbers {
             format!("{} | {}", line_no, piece)

@@ -2610,3 +2610,96 @@ fn structured_content_is_attached_for_2025_06_18_and_newer() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn chunked_transfer_encoding_and_expect_100_continue_over_real_tcp() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let _guard = SERVER_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    server::start("127.0.0.1", 0).unwrap();
+    let port = server::bound_port().unwrap();
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+
+    let payload = r#"{"jsonrpc":"2.0","id":77,"method":"ping"}"#;
+    let split = payload.len() / 2;
+    let part1 = &payload[..split];
+    let part2 = &payload[split..];
+
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut interim = [0u8; 64];
+    let n = stream.read(&mut interim).unwrap();
+    let interim_str = std::str::from_utf8(&interim[..n]).unwrap();
+    assert!(
+        interim_str.starts_with("HTTP/1.1 100 Continue\r\n\r\n"),
+        "expected 100 Continue, got: {interim_str:?}"
+    );
+
+    let chunked_body = format!(
+        "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        part1.len(),
+        part1,
+        part2.len(),
+        part2
+    );
+    stream.write_all(chunked_body.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head1 = std::str::from_utf8(&buf[..head_end]).unwrap().to_string();
+    assert!(head1.contains("HTTP/1.1 200 OK"), "{head1}");
+    let cl1: usize = head1
+        .lines()
+        .find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse().ok())
+        })
+        .unwrap();
+    let mut leftover = buf[head_end + 4..].to_vec();
+    while leftover.len() < cl1 {
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        leftover.extend_from_slice(&tmp[..n]);
+    }
+    let parsed1: Value = serde_json::from_slice(&leftover[..cl1]).unwrap();
+    assert_eq!(parsed1["id"], 77);
+
+    // Reuse the same Keep-Alive socket for a second chunked request without Expect.
+    let payload2 = r#"{"jsonrpc":"2.0","id":78,"method":"ping"}"#;
+    let req2 = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        payload2.len(),
+        payload2
+    );
+    stream.write_all(req2.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut rest = leftover[cl1..].to_vec();
+    stream.read_to_end(&mut rest).unwrap();
+    let raw2 = String::from_utf8(rest).unwrap();
+    let (head2, body_out2) = raw2.split_once("\r\n\r\n").unwrap();
+    assert!(head2.contains("HTTP/1.1 200 OK"), "{head2}");
+    let parsed2: Value = serde_json::from_str(body_out2).unwrap();
+    assert_eq!(parsed2["id"], 78);
+
+    server::stop();
+}

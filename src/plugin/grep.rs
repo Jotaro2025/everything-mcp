@@ -374,6 +374,33 @@ fn scan_candidates(
     )
 }
 
+const PREFETCH_BATCH: usize = 4;
+
+struct PrefetchItem<'a> {
+    path: &'a String,
+    result: Result<Option<String>, read::ReadError>,
+    local_bytes: u64,
+    local_stop: Option<&'static str>,
+}
+
+fn prefilter_and_decode(
+    raw: Vec<u8>,
+    re: &Regex,
+    bytes_re: Option<&regex::bytes::Regex>,
+) -> Option<String> {
+    if let Some(bre) = bytes_re {
+        let can_prefilter = !raw.starts_with(&[0xFF, 0xFE])
+            && !raw.starts_with(&[0xFE, 0xFF])
+            && ((re.as_str().is_ascii() && !re.as_str().contains('\\'))
+                || core::str::from_utf8(raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw))
+                    .is_ok());
+        if can_prefilter && !bre.is_match(&raw) {
+            return None;
+        }
+    }
+    Some(read::decode_bytes_owned(raw).0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_candidates_budgeted(
     re: &Regex,
@@ -398,10 +425,14 @@ fn scan_candidates_budgeted(
     // 它才是真正防「一次 grep 把上下文炸掉」的闸门。
     let mut budget = read::MAX_WINDOW_BYTES;
 
-    'files: for (path, is_folder) in entries {
-        if *is_folder {
-            continue;
-        }
+    let file_paths: Vec<&String> = entries
+        .iter()
+        .filter(|(_, is_folder)| !*is_folder)
+        .map(|(path, _)| path)
+        .collect();
+    let mut idx = 0usize;
+
+    'files: while idx < file_paths.len() {
         // 到量就停：content 模式按命中行数算，其余模式按文件数算。
         let listed = match mode {
             OutputMode::Content => hits.len(),
@@ -417,69 +448,141 @@ fn scan_candidates_budgeted(
             truncated = true;
             break;
         }
-        // 二进制 / 超大 / 黑名单 / 读不了 —— 跳过这个文件，不中断整次搜索。
-        let raw = match read::read_raw(path, scan) {
-            Ok(raw) => raw,
-            Err(error) => {
-                files_skipped += 1;
-                if error.code == read::ERR_BINARY_CONTENT {
-                    binary_skipped += 1;
-                }
-                continue;
-            }
+
+        let remaining_files = file_paths.len() - idx;
+        let can_parallel = remaining_files >= PREFETCH_BATCH
+            && head_limit.saturating_sub(listed) > PREFETCH_BATCH
+            && scan.remaining_bytes() >= (PREFETCH_BATCH as u64) * (read::MAX_FILE_BYTES + 1);
+
+        let batch_results: Vec<PrefetchItem<'_>> = if can_parallel {
+            let batch = &file_paths[idx..idx + PREFETCH_BATCH];
+            let deadline = scan.deadline;
+            idx += PREFETCH_BATCH;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|&path| {
+                        s.spawn(move || {
+                            let mut local = ScanBudget::until(read::MAX_FILE_BYTES + 1, deadline);
+                            let result = read::read_raw(path, &mut local)
+                                .map(|raw| prefilter_and_decode(raw, re, bytes_re));
+                            PrefetchItem {
+                                path,
+                                result,
+                                local_bytes: local.bytes,
+                                local_stop: local.stop_reason,
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("grep prefetch worker panicked"))
+                    .collect()
+            })
+        } else {
+            let path = file_paths[idx];
+            idx += 1;
+            let result =
+                read::read_raw(path, scan).map(|raw| prefilter_and_decode(raw, re, bytes_re));
+            vec![PrefetchItem {
+                path,
+                result,
+                local_bytes: 0,
+                local_stop: None,
+            }]
         };
-        files_scanned += 1;
-        // The shared budget charges every OS read, including binary sniffing.
 
-        if let Some(bre) = bytes_re.as_ref() {
-            let can_prefilter = !raw.starts_with(&[0xFF, 0xFE])
-                && !raw.starts_with(&[0xFE, 0xFF])
-                && ((re.as_str().is_ascii() && !re.as_str().contains('\\'))
-                    || core::str::from_utf8(raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw))
-                        .is_ok());
-            if can_prefilter && !bre.is_match(&raw) {
-                continue;
-            }
-        }
-        let (text, _) = read::decode_bytes_owned(raw);
-
-        let (file_hits, clipped, stopped) = scan_text_budgeted(
-            re,
-            path,
-            &text,
-            mode,
-            head_limit,
-            context_lines,
-            &mut hits,
-            &mut budget,
-            scan,
-        );
-        clipped_lines += clipped;
-        if file_hits > 0 {
-            // 非 content 模式的载荷是路径，也要计账。
-            if mode != OutputMode::Content {
-                if path.len() + 8 > budget {
-                    truncation_reason = Some("output_budget");
+        for (
+            batch_pos,
+            PrefetchItem {
+                path,
+                result: res,
+                local_bytes,
+                local_stop,
+            },
+        ) in batch_results.into_iter().enumerate()
+        {
+            if batch_pos > 0 {
+                let listed = match mode {
+                    OutputMode::Content => hits.len(),
+                    _ => per_file.len(),
+                };
+                if listed >= head_limit {
                     truncated = true;
-                    break;
+                    truncation_reason = Some("head_limit");
+                    break 'files;
                 }
-                budget -= path.len() + 8;
+                if !scan.check() || budget == 0 {
+                    truncation_reason = scan.stop_reason.or(Some("output_budget"));
+                    truncated = true;
+                    break 'files;
+                }
             }
-            per_file.push((path.clone(), file_hits));
-        }
-        if stopped {
-            truncation_reason = scan.stop_reason.or(Some(if hits.len() >= head_limit {
-                "head_limit"
-            } else {
-                "output_budget"
-            }));
-            truncated = true;
-            break 'files;
-        }
-        if mode != OutputMode::Content && per_file.len() >= head_limit {
-            truncation_reason = Some("head_limit");
-            truncated = true;
-            break;
+            if local_bytes > 0 {
+                scan.bytes = scan.bytes.saturating_add(local_bytes);
+            }
+            if matches!(local_stop, Some("deadline" | "cancelled")) {
+                scan.stop_reason = local_stop;
+                truncation_reason = local_stop;
+                truncated = true;
+                break 'files;
+            }
+
+            // 二进制 / 超大 / 黑名单 / 读不了 —— 跳过这个文件，不中断整次搜索。
+            let maybe_text = match res {
+                Ok(t) => t,
+                Err(error) => {
+                    files_skipped += 1;
+                    if error.code == read::ERR_BINARY_CONTENT {
+                        binary_skipped += 1;
+                    }
+                    continue;
+                }
+            };
+            files_scanned += 1;
+            let Some(text) = maybe_text else {
+                continue;
+            };
+
+            let (file_hits, clipped, stopped) = scan_text_budgeted(
+                re,
+                path,
+                &text,
+                mode,
+                head_limit,
+                context_lines,
+                &mut hits,
+                &mut budget,
+                scan,
+            );
+            clipped_lines += clipped;
+            if file_hits > 0 {
+                // 非 content 模式的载荷是路径，也要计账。
+                if mode != OutputMode::Content {
+                    if path.len() + 8 > budget {
+                        truncation_reason = Some("output_budget");
+                        truncated = true;
+                        break 'files;
+                    }
+                    budget -= path.len() + 8;
+                }
+                per_file.push((path.clone(), file_hits));
+            }
+            if stopped {
+                truncation_reason = scan.stop_reason.or(Some(if hits.len() >= head_limit {
+                    "head_limit"
+                } else {
+                    "output_budget"
+                }));
+                truncated = true;
+                break 'files;
+            }
+            if mode != OutputMode::Content && per_file.len() >= head_limit {
+                truncation_reason = Some("head_limit");
+                truncated = true;
+                break 'files;
+            }
         }
     }
 
@@ -1039,6 +1142,49 @@ mod tests {
         assert_eq!(o.binary_skipped, 2, "pdf/docx 都算二进制跳过");
         assert_eq!(o.files_scanned, 1, "只有 .txt 真正被读");
         assert_eq!(o.payload.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_candidates_parallel_prefetch_preserves_order_and_limits() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("everything_mcp_grep_par_{unique}"));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut entries = Vec::new();
+        for i in 0..10 {
+            let name = format!("f{i:02}.txt");
+            let content = if i % 2 == 0 {
+                format!("line before\nhit_{i:02}\n")
+            } else {
+                "no match here\n".to_string()
+            };
+            let path = root.join(&name);
+            std::fs::write(&path, content).unwrap();
+            entries.push((path.to_string_lossy().into_owned(), false));
+        }
+
+        let o = scan_candidates(
+            &build_re("hit_\\d+", false),
+            entries.len(),
+            false,
+            &entries,
+            OutputMode::Content,
+            10,
+        );
+        assert_eq!(o.files_scanned, 10);
+        let texts: Vec<&str> = match &o.payload {
+            GrepPayload::Content(h) => h.iter().map(|hit| hit.text.as_str()).collect(),
+            _ => panic!("expected content hits"),
+        };
+        assert_eq!(
+            texts,
+            vec!["hit_00", "hit_02", "hit_04", "hit_06", "hit_08"]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -8,11 +8,14 @@ use std::time::{Duration, Instant};
 pub(crate) struct ScanBudget {
     pub bytes: u64,
     limit: u64,
-    deadline: Instant,
+    pub(crate) deadline: Instant,
     pub stop_reason: Option<&'static str>,
 }
 
 impl ScanBudget {
+    pub fn remaining_bytes(&self) -> u64 {
+        self.limit.saturating_sub(self.bytes)
+    }
     pub fn new(limit: u64, duration: Duration) -> Self {
         Self::until(limit, Instant::now() + duration)
     }
