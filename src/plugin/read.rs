@@ -344,7 +344,12 @@ fn binary_message(path: &str, reason: &str) -> String {
 /// 第 4 步是中文 Windows 上读 GBK 老文档 / 日志的关键：没有它，GBK 正文会
 /// 整篇变成替换字符（实测主程序自己的 `utf8_basic_string_get_text_plain_file`
 /// 就是这个行为，所以没用它）。
+#[cfg(test)]
 fn decode_bytes(raw: &[u8]) -> (String, &'static str) {
+    decode_bytes_owned(raw.to_vec())
+}
+
+pub(crate) fn decode_bytes_owned(mut raw: Vec<u8>) -> (String, &'static str) {
     if raw.starts_with(&[0xFF, 0xFE]) {
         let iter = raw[2..]
             .as_chunks::<2>()
@@ -368,15 +373,30 @@ fn decode_bytes(raw: &[u8]) -> (String, &'static str) {
         return (s, "utf-16be");
     }
     // UTF-8 BOM 交给下面的分支处理（会作为 \u{feff} 留在串首），这里显式剥掉。
-    let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-    if let Ok(s) = core::str::from_utf8(body) {
-        return (s.to_string(), "utf-8");
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        if core::str::from_utf8(&raw[3..]).is_ok() {
+            raw.drain(..3);
+            // SAFETY/invariant: raw[3..] was just validated as UTF-8.
+            if let Ok(s) = String::from_utf8(raw) {
+                return (s, "utf-8");
+            }
+            return (String::new(), "utf-8");
+        }
+        let body = &raw[3..];
+        if let Some(s) = decode_ansi(body, CP_ACP) {
+            return (s, "ansi");
+        }
+        return (String::from_utf8_lossy(body).into_owned(), "utf-8-lossy");
     }
+    raw = match String::from_utf8(raw) {
+        Ok(s) => return (s, "utf-8"),
+        Err(e) => e.into_bytes(),
+    };
     // 不是合法 UTF-8 且无 BOM —— 按本机 ANSI 代码页解（中文 Windows 即 GBK）。
-    if let Some(s) = decode_ansi(body, CP_ACP) {
+    if let Some(s) = decode_ansi(&raw, CP_ACP) {
         return (s, "ansi");
     }
-    (String::from_utf8_lossy(body).into_owned(), "utf-8-lossy")
+    (String::from_utf8_lossy(&raw).into_owned(), "utf-8-lossy")
 }
 
 /// 用 Windows 的 `MultiByteToWideChar` 按指定代码页解码。
@@ -433,7 +453,7 @@ pub(crate) fn clip_line(line: &str) -> (String, bool) {
 }
 
 /// Open, validate and read through ONE handle. No path is reopened after checking.
-fn read_raw(path: &str, budget: &mut ScanBudget) -> Result<Vec<u8>, ReadError> {
+pub(crate) fn read_raw(path: &str, budget: &mut ScanBudget) -> Result<Vec<u8>, ReadError> {
     let fail = |code, message| ReadError::at(code, message, path);
     if sensitive::is_sensitive_path(path) {
         return Err(fail(ERR_PATH_DENIED, sensitive::denied_message(path)));
@@ -486,16 +506,26 @@ fn read_opened(
     if let Some(reason) = binary_reason(&[], path) {
         return Err(fail(ERR_BINARY_CONTENT, binary_message(path, reason)));
     }
-    let raw = read_limited(file, path, budget)?;
+    let raw = read_limited_with_hint(file, path, budget, meta.len() as usize)?;
     Ok(raw)
 }
 
 /// At most MAX_FILE_BYTES + 1 bytes are allocated/read, even if a file grows.
 /// The first 4 KiB is sampled before reading the rest; failed reads remain charged.
+#[cfg(test)]
 fn read_limited(
     reader: &mut impl Read,
     path: &str,
     budget: &mut ScanBudget,
+) -> Result<Vec<u8>, ReadError> {
+    read_limited_with_hint(reader, path, budget, 0)
+}
+
+fn read_limited_with_hint(
+    reader: &mut impl Read,
+    path: &str,
+    budget: &mut ScanBudget,
+    size_hint: usize,
 ) -> Result<Vec<u8>, ReadError> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -525,6 +555,12 @@ fn read_limited(
                 ));
             }
             sniffed = true;
+            if n > 0 && size_hint > raw.len() {
+                let target = size_hint.min(MAX_FILE_BYTES as usize);
+                if target > raw.capacity() {
+                    raw.reserve_exact(target - raw.len());
+                }
+            }
         }
         if raw.len() as u64 > MAX_FILE_BYTES {
             return Err(ReadError::at(
@@ -540,8 +576,9 @@ fn read_limited(
 }
 
 /// grep shares its request budget with every file, including rejected files.
+#[cfg(test)]
 pub(crate) fn read_text_budgeted(path: &str, budget: &mut ScanBudget) -> Result<String, ReadError> {
-    read_raw(path, budget).map(|raw| decode_bytes(&raw).0)
+    read_raw(path, budget).map(|raw| decode_bytes_owned(raw).0)
 }
 
 #[cfg(test)]
@@ -646,12 +683,13 @@ pub fn read_file(
     }
     let mut budget = ScanBudget::new(MAX_FILE_BYTES + 1, Duration::from_secs(30));
     let raw = read_raw(&path, &mut budget)?;
-    let (text, encoding) = decode_bytes(&raw);
+    let size = raw.len() as u64;
+    let (text, encoding) = decode_bytes_owned(raw);
 
     let window = build_window(&text, start_line, max_lines, line_numbers);
     Ok(FileContent {
         path,
-        size: raw.len() as u64,
+        size,
         total_lines: window.total_lines,
         start_line,
         lines_returned: window.lines_returned,
@@ -663,6 +701,79 @@ pub fn read_file(
         encoding,
         line_numbers,
         text: window.text,
+    })
+}
+
+/// 读取文件末尾最多 `tail_lines` 行（仍受 [`MAX_WINDOW_BYTES`] 与 [`MAX_LINE_CHARS`] 约束）。
+pub fn read_file_tail(
+    path: &str,
+    tail_lines: usize,
+    line_numbers: bool,
+) -> Result<FileContent, ReadError> {
+    let path = validate_path(path).map_err(|m| ReadError::new(ERR_INVALID_ARGUMENT, m))?;
+    if tail_lines == 0 || tail_lines > MAX_MAX_LINES {
+        return Err(ReadError::new(
+            ERR_INVALID_ARGUMENT,
+            format!(
+                "'tail_lines' must be between 1 and {}; received {}",
+                MAX_MAX_LINES, tail_lines
+            ),
+        ));
+    }
+    let mut budget = ScanBudget::new(MAX_FILE_BYTES + 1, Duration::from_secs(30));
+    let raw = read_raw(&path, &mut budget)?;
+    let size = raw.len() as u64;
+    let (text, encoding) = decode_bytes_owned(raw);
+
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let want_from = total.saturating_sub(tail_lines);
+    let mut kept: Vec<(usize, String)> = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut clipped = 0usize;
+    let mut truncated = false;
+
+    for (idx, &line) in lines[want_from..].iter().enumerate().rev() {
+        let line_no = want_from + idx + 1;
+        let (piece, was_clipped) = clip_line(line);
+        let formatted = if line_numbers {
+            format!("{} | {}", line_no, piece)
+        } else {
+            piece
+        };
+        let extra = formatted.len() + usize::from(!kept.is_empty());
+        if used_bytes + extra > MAX_WINDOW_BYTES {
+            truncated = true;
+            break;
+        }
+        used_bytes += extra;
+        clipped += usize::from(was_clipped);
+        kept.push((line_no, formatted));
+    }
+    kept.reverse();
+
+    let start_line = kept.first().map_or(total + 1, |(n, _)| *n);
+    let lines_returned = kept.len();
+    let mut out = String::with_capacity(used_bytes);
+    for (i, (_, line)) in kept.into_iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+
+    Ok(FileContent {
+        path,
+        size,
+        total_lines: total,
+        start_line,
+        lines_returned,
+        truncated,
+        clipped_lines: clipped,
+        next_start_line: None,
+        encoding,
+        line_numbers,
+        text: out,
     })
 }
 

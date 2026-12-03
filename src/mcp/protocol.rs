@@ -88,12 +88,21 @@ pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 
 /// legacy 时代：initialize 握手，2024-11-05 修订版。
 pub const PROTOCOL_VERSION_LEGACY: &str = "2024-11-05";
+/// 中间握手时代修订版（Streamable HTTP + ToolAnnotations / structuredContent）。
+pub const PROTOCOL_VERSION_2025_03_26: &str = "2025-03-26";
+pub const PROTOCOL_VERSION_2025_06_18: &str = "2025-06-18";
+pub const PROTOCOL_VERSION_2025_11_25: &str = "2025-11-25";
 /// modern 时代：逐请求 _meta 版本声明，2026-07-28 修订版（当前最新）。
 pub const PROTOCOL_VERSION_MODERN: &str = "2026-07-28";
 /// 本服务端支持的协议版本。同时用于 discover 结果与 -32022 错误的
 /// `data.supported` 列表 —— 客户端从中选一个重试即可。
-pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] =
-    [PROTOCOL_VERSION_LEGACY, PROTOCOL_VERSION_MODERN];
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+    PROTOCOL_VERSION_LEGACY,
+    PROTOCOL_VERSION_2025_03_26,
+    PROTOCOL_VERSION_2025_06_18,
+    PROTOCOL_VERSION_2025_11_25,
+    PROTOCOL_VERSION_MODERN,
+];
 
 /// `_meta` 中承载协议版本的键（2026-07-28）。
 pub const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -118,6 +127,43 @@ pub const CACHE_SCOPE_PUBLIC: &str = "public";
 /// 是否是 modern 时代的版本声明（决定逐请求语义）。
 pub fn is_modern_version(version: &str) -> bool {
     version == PROTOCOL_VERSION_MODERN
+}
+
+/// 2025-06-18 起 `tools/call` 成功结果可附带 `structuredContent` 对象。
+pub fn supports_structured_content(version: &str) -> bool {
+    matches!(
+        version,
+        PROTOCOL_VERSION_2025_06_18 | PROTOCOL_VERSION_2025_11_25 | PROTOCOL_VERSION_MODERN
+    )
+}
+
+/// 从 `content` 文本块提取 JSON 对象并附到 `structuredContent`（保留原 `content` 向后兼容）。
+pub fn with_structured_content(mut result: Value) -> Value {
+    let structured = match result.get("content").and_then(Value::as_array) {
+        Some(items) if items.len() == 1 => items[0]
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(Value::is_object),
+        Some(items) if items.len() == 2 => items[0]
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| match v {
+                Value::Object(mut map) => {
+                    if let Some(body) = items[1].get("text") {
+                        map.insert("text".to_string(), body.clone());
+                    }
+                    Some(Value::Object(map))
+                }
+                _ => None,
+            }),
+        _ => None,
+    };
+    if let (Some(sc), Some(obj)) = (structured, result.as_object_mut()) {
+        obj.insert("structuredContent".to_string(), sc);
+    }
+    result
 }
 
 /// 从请求 params 的 `_meta` 里取出客户端声明的协议版本。
@@ -609,6 +655,12 @@ fn build_tools_list(mode: GlobalSearchMode) -> Value {
                             "type": "boolean",
                             "description": "Prepend 'line | ' numbers to each line (default false).",
                             "default": false
+                        },
+                        "tail_lines": {
+                            "type": "integer",
+                            "description": "Read the last N lines (1..4000, 128 KiB cap). Conflicts with 'start_line'.",
+                            "minimum": 1,
+                            "maximum": 4000
                         }
                     },
                     "required": ["path"]

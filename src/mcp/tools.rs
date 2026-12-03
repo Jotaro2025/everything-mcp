@@ -836,6 +836,36 @@ fn tool_read_file(args: &Value) -> Result<ToolOutput, (i32, String)> {
                     .into(),
             )),
         };
+    let has_start_line = args.get("start_line").is_some_and(|v| !v.is_null());
+    let tail_lines = match args.get("tail_lines") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            if has_start_line {
+                return Err((
+                    INVALID_PARAMS,
+                    "'tail_lines' cannot be combined with 'start_line'".into(),
+                ));
+            }
+            let n = usize_arg(
+                args,
+                "tail_lines",
+                plugin::read::DEFAULT_MAX_LINES as u64,
+                plugin::read::MAX_MAX_LINES as u64,
+            )?;
+            if n == 0 || n > plugin::read::MAX_MAX_LINES {
+                return Err((
+                    INVALID_PARAMS,
+                    format!(
+                        "'tail_lines' must be between 1 and {}; received {}",
+                        plugin::read::MAX_MAX_LINES,
+                        n
+                    ),
+                ));
+            }
+            Some(n)
+        }
+    };
+
     let start_line = usize_arg(args, "start_line", 1, usize::MAX as u64)?;
     let max_lines = usize_arg(
         args,
@@ -864,7 +894,11 @@ fn tool_read_file(args: &Value) -> Result<ToolOutput, (i32, String)> {
 
     let line_numbers = bool_arg(args, "line_numbers", false)?;
 
-    match plugin::read::read_file(&path, start_line, max_lines, line_numbers) {
+    let read_result = match tail_lines {
+        Some(n) => plugin::read::read_file_tail(&path, n, line_numbers),
+        None => plugin::read::read_file(&path, start_line, max_lines, line_numbers),
+    };
+    match read_result {
         Ok(c) => {
             let meta = serde_json::to_string_pretty(&json!({
                 "path": c.path,

@@ -853,8 +853,10 @@ request declares, so both client generations work:
 
 | Client era              | How the version is declared                                            | Behavior                                                                 |
 | ----------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| legacy (2024-11-05)     | `initialize` handshake, or no version information at all               | 200 + JSON-RPC response; unknown methods 200 + `-32601`; notifications 202 with empty body |
-| modern (2026-07-28)     | `MCP-Protocol-Version` request header + `io.modelcontextprotocol/protocolVersion` in `_meta` | `server/discover` available; unknown methods 404; notifications 202 with empty body; header/body mismatch `-32020`; unsupported version 400 + `-32022` (`data.supported` lists the usable versions) |
+| Handshake era (`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`) | `initialize` handshake, `MCP-Protocol-Version` header, or no version | 200 + JSON-RPC response; unknown methods 200 + `-32601`; notifications 202 with empty body; `2025-06-18`+ `tools/call` includes `structuredContent` |
+| modern (`2026-07-28`)   | `MCP-Protocol-Version` request header + `io.modelcontextprotocol/protocolVersion` in `_meta` | `server/discover` available; unknown methods 404; notifications 202 with empty body; header/body mismatch `-32020`; unsupported version 400 + `-32022` (`data.supported` lists the usable versions); `tools/call` includes `structuredContent` |
+
+The transport also supports **JSON-RPC 2.0 batch requests** (arrays `[...]`, returning `202` with an empty body when all items are notifications) and **HTTP/1.1 Keep-Alive** connection reuse.
 
 **`resultType` (2026-07-28):** every modern-era response result carries
 `resultType: "complete"` (a MUST from this revision onward; a missing field is

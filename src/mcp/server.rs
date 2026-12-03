@@ -22,11 +22,12 @@
 //! 关闭机制：使用 `shutdown` AtomicBool 与一个 `Mutex<Option<JoinHandle>>`
 //! 保存监听线程句柄，PM_STOP 时调用 `stop()` 标记关闭、join 线程。
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
@@ -100,8 +101,23 @@ impl Drop for ConnectionGuard {
     }
 }
 
+struct ConnJob {
+    id: usize,
+    stream: TcpStream,
+    shutdown: Arc<AtomicBool>,
+}
+
+struct WorkerPoolState {
+    queue: VecDeque<ConnJob>,
+    idle: usize,
+    closed: bool,
+}
+
+type WorkerPool = Arc<(Mutex<WorkerPoolState>, Condvar)>;
+
 struct ServerHandle {
-    shutdown: std::sync::Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    pool: WorkerPool,
     /// 实际绑定的地址：`port` 传 0 时由系统分配，调用方用 [`bound_port`] 查。
     local: SocketAddr,
     /// 自连接唤醒地址：阻塞 accept 的打断手段（stop() 往这里连一下）。
@@ -153,19 +169,29 @@ pub fn start(bind: &str, port: u16) -> Result<(), String> {
     };
     let local = local.unwrap_or(wakeup);
 
-    let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_thread = shutdown.clone();
+    let pool: WorkerPool = Arc::new((
+        Mutex::new(WorkerPoolState {
+            queue: VecDeque::new(),
+            idle: 0,
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+    let pool_thread = pool.clone();
 
     let handle = thread::Builder::new()
         .name("everything-mcp-listen".into())
         .spawn(move || {
-            run_listener(listener, shutdown_thread);
+            run_listener(listener, shutdown_thread, pool_thread);
         })
         .map_err(|e| format!("spawn listener thread failed: {}", e))?;
 
     let mut slot = SERVER.lock().unwrap_or_else(|p| p.into_inner());
     *slot = Some(ServerHandle {
         shutdown,
+        pool,
         local,
         wakeup,
         thread: Mutex::new(Some(handle)),
@@ -206,6 +232,12 @@ pub fn stop() {
         if let Some(t) = joined {
             let _ = t.join();
         }
+
+        {
+            let (lock, cvar) = &*s.pool;
+            lock.lock().unwrap_or_else(|p| p.into_inner()).closed = true;
+            cvar.notify_all();
+        }
     }
 
     // No further registrations after joining the listener. Shutdown interrupts
@@ -224,7 +256,44 @@ pub fn stop() {
     }
 }
 
-fn run_listener(listener: TcpListener, shutdown: std::sync::Arc<AtomicBool>) {
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn run_worker(pool: WorkerPool, initial: ConnJob) {
+    let mut current = Some(initial);
+    loop {
+        if let Some(job) = current.take() {
+            let _guard = ConnectionGuard(job.id);
+            REQUEST_SHUTDOWN.with(|slot| *slot.borrow_mut() = Some(job.shutdown.clone()));
+            let _ = handle_connection(job.stream, job.shutdown);
+        }
+        let (lock, cvar) = &*pool;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            return;
+        }
+        if let Some(next) = state.queue.pop_front() {
+            current = Some(next);
+            continue;
+        }
+        state.idle += 1;
+        let (mut state, wait_res) = cvar
+            .wait_timeout_while(state, WORKER_IDLE_TIMEOUT, |s| {
+                !s.closed && s.queue.is_empty()
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        state.idle = state.idle.saturating_sub(1);
+        if state.closed {
+            return;
+        }
+        match state.queue.pop_front() {
+            Some(next) => current = Some(next),
+            None if wait_res.timed_out() => return,
+            None => {}
+        }
+    }
+}
+
+fn run_listener(listener: TcpListener, shutdown: Arc<AtomicBool>, pool: WorkerPool) {
     // Wait for readiness rather than sleeping between accepts. A finite poll
     // also guarantees shutdown if the self-connect wakeup fails.
     while !shutdown.load(Ordering::SeqCst) {
@@ -269,31 +338,45 @@ fn run_listener(listener: TcpListener, shutdown: std::sync::Arc<AtomicBool>) {
                     .push((id, control));
                 let current = INFLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
                 PEAK_INFLIGHT.fetch_max(current, Ordering::Relaxed);
-                let s_clone = shutdown.clone();
-                let spawned = thread::Builder::new()
-                    .name("everything-mcp-conn".into())
-                    .spawn(move || {
-                        let _guard = ConnectionGuard(id);
-                        REQUEST_SHUTDOWN.with(|slot| *slot.borrow_mut() = Some(s_clone.clone()));
-                        let _ = handle_connection(stream, s_clone);
-                    });
-                match spawned {
-                    Ok(handle) => {
-                        let mut reg = CONN_THREADS.lock().unwrap_or_else(|p| p.into_inner());
-                        let mut i = 0;
-                        while i < reg.len() {
-                            if reg[i].is_finished() {
-                                // is_finished may precede the last thread cleanup;
-                                // join even completed threads before discarding handles.
-                                let _ = reg.swap_remove(i).join();
-                            } else {
-                                i += 1;
-                            }
-                        }
-                        reg.push(handle);
+                let job = ConnJob {
+                    id,
+                    stream,
+                    shutdown: shutdown.clone(),
+                };
+                let dispatched_to_idle = {
+                    let (lock, cvar) = &*pool;
+                    let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    if state.idle > 0 {
+                        state.queue.push_back(job);
+                        cvar.notify_one();
+                        None
+                    } else {
+                        Some(job)
                     }
-                    Err(_) => {
-                        drop(ConnectionGuard(id));
+                };
+                if let Some(job) = dispatched_to_idle {
+                    let pool_clone = pool.clone();
+                    let spawned = thread::Builder::new()
+                        .name("everything-mcp-conn".into())
+                        .spawn(move || run_worker(pool_clone, job));
+                    match spawned {
+                        Ok(handle) => {
+                            let mut reg = CONN_THREADS.lock().unwrap_or_else(|p| p.into_inner());
+                            let mut i = 0;
+                            while i < reg.len() {
+                                if reg[i].is_finished() {
+                                    // is_finished may precede the last thread cleanup;
+                                    // join even completed threads before discarding handles.
+                                    let _ = reg.swap_remove(i).join();
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            reg.push(handle);
+                        }
+                        Err(_) => {
+                            drop(ConnectionGuard(id));
+                        }
                     }
                 }
             }
@@ -312,70 +395,94 @@ fn run_listener(listener: TcpListener, shutdown: std::sync::Arc<AtomicBool>) {
 /// 上执行 —— 这套流程已经在工作线程上验证过是安全的。只有 tools/call 命中
 /// search_in_folder 时，search_in_folder 内部会自行把 db_query_search2 marshal
 /// 到 Everything 主线程；调用方无需关心。
+/// Keep-Alive 空闲等待上限：两条请求之间超过这个时间没有新字节就收起连接。
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+
 fn handle_connection(
     mut stream: TcpStream,
     shutdown: std::sync::Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    if shutdown.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    // 阻塞 accept 出来的 stream 天生是阻塞模式。读写超时按连接总时限的
-    // 剩余量逐次设置（见 read_bounded）。
-    let deadline = Instant::now() + CONNECTION_DEADLINE;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
-    let (req_head, leftover) = match read_http_head(&mut stream, deadline) {
-        Ok(r) => r,
-        Err(e) => {
-            let body = format!("HTTP parse error: {}", e);
-            let _ = stream.write_all(bad_request(&body).as_bytes());
+    let mut buffered = Vec::new();
+    let mut first_request = true;
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
             return Ok(());
         }
-    };
+        // 阻塞 accept 出来的 stream 天生是阻塞模式。读写超时按连接总时限的
+        // 剩余量逐次设置（见 read_bounded）。
+        let head_deadline = Instant::now()
+            + if first_request {
+                CONNECTION_DEADLINE
+            } else {
+                KEEPALIVE_IDLE
+            };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
-    // 防线顺序（2026-10 审计修复）：方法 / 路径 / Origin 的校验必须发生在
-    // 读取 body 之前 —— 否则不可信来源可以先用超大 body 耗尽资源，再等
-    // 校验被拒，防线形同虚设。读 body 需要的信息只有 Content-Length。
-    if req_head.method == "OPTIONS" {
-        // 浏览器对带 JSON 的 POST 必发预检。按 Origin 白名单应答：
-        // 放行的来源回 204 + 精确回显，其余 403 —— 预检结果与实际
-        // POST 的命运一致，不出现「预检过了、请求被拒」的裂缝。
-        let body = match req_head.origin.as_deref() {
-            Some(o) if origin_allowed(o) => preflight_response(o.trim()),
-            _ => forbidden(r#"{"error":"origin not allowed"}"#),
+        let req_head =
+            match read_http_head(&mut stream, &mut buffered, head_deadline, first_request) {
+                Ok(Some(r)) => r,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    let body = format!("HTTP parse error: {}", e);
+                    let _ = stream.write_all(bad_request(&body).as_bytes());
+                    return Ok(());
+                }
+            };
+        first_request = false;
+        let deadline = Instant::now() + CONNECTION_DEADLINE;
+
+        // 防线顺序（2026-10 审计修复）：方法 / 路径 / Origin 的校验必须发生在
+        // 读取 body 之前 —— 否则不可信来源可以先用超大 body 耗尽资源，再等
+        // 校验被拒，防线形同虚设。读 body 需要的信息只有 Content-Length。
+        if req_head.method == "OPTIONS" {
+            // 浏览器对带 JSON 的 POST 必发预检。按 Origin 白名单应答：
+            // 放行的来源回 204 + 精确回显，其余 403 —— 预检结果与实际
+            // POST 的命运一致，不出现「预检过了、请求被拒」的裂缝。
+            let body = match req_head.origin.as_deref() {
+                Some(o) if origin_allowed(o) => preflight_response(o.trim()),
+                _ => forbidden(r#"{"error":"origin not allowed"}"#),
+            };
+            let _ = stream.write_all(body.as_bytes());
+            return Ok(());
+        }
+        if req_head.method != "POST" || (req_head.path != "/" && req_head.path != "/mcp") {
+            let _ =
+                stream.write_all(with_cors(not_allowed(), req_head.origin.as_deref()).as_bytes());
+            return Ok(());
+        }
+        if let Some(body) = origin_error(req_head.origin.as_deref()) {
+            let _ = stream.write_all(forbidden(&body).as_bytes());
+            return Ok(());
+        }
+
+        let req = match read_http_body(&mut stream, &req_head, &mut buffered, deadline) {
+            Ok(r) => r,
+            Err(e) => {
+                let body = format!("HTTP body error: {}", e);
+                let _ = stream.write_all(
+                    with_cors(bad_request(&body), req_head.origin.as_deref()).as_bytes(),
+                );
+                return Ok(());
+            }
         };
-        let _ = stream.write_all(body.as_bytes());
-        return Ok(());
-    }
-    if req_head.method != "POST" || (req_head.path != "/" && req_head.path != "/mcp") {
-        let _ = stream.write_all(with_cors(not_allowed(), req_head.origin.as_deref()).as_bytes());
-        return Ok(());
-    }
-    if let Some(body) = origin_error(req_head.origin.as_deref()) {
-        let _ = stream.write_all(forbidden(&body).as_bytes());
-        return Ok(());
-    }
 
-    let req = match read_http_body(&mut stream, &req_head, leftover, deadline) {
-        Ok(r) => r,
-        Err(e) => {
-            let body = format!("HTTP body error: {}", e);
-            let _ = stream
-                .write_all(with_cors(bad_request(&body), req_head.origin.as_deref()).as_bytes());
+        // dispatch_rpc_http 在本工作线程上执行：HTTP 解析、JSON-RPC 分发、tools/list /
+        // ping 都不接触 Everything DB，留在工作线程上最自然也最快。只有 tools/call 命中
+        // search_in_folder 时，search_in_folder 内部会自行把 db_query_search2 marshal
+        // 到 Everything 主线程；调用方无需关心。
+        let (status, body) = dispatch_rpc_http(&req.body, &req_head);
+        let keep_alive = req_head.keep_alive && !shutdown.load(Ordering::SeqCst);
+        let resp = with_cors(
+            http_response_conn(status, &body, keep_alive),
+            req_head.origin.as_deref(),
+        );
+        if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
             return Ok(());
         }
-    };
-
-    // dispatch_rpc_http 在本工作线程上执行：HTTP 解析、JSON-RPC 分发、tools/list /
-    // ping 都不接触 Everything DB，留在工作线程上最自然也最快。只有 tools/call 命中
-    // search_in_folder 时，search_in_folder 内部会自行把 db_query_search2 marshal
-    // 到 Everything 主线程；调用方无需关心。
-    let (status, body) = dispatch_rpc_http(&req.body, &req_head);
-
-    let resp = with_cors(http_response(status, &body), req_head.origin.as_deref());
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
-    Ok(())
+        if !keep_alive {
+            return Ok(());
+        }
+    }
 }
 
 // ====================================================================
@@ -400,6 +507,8 @@ pub struct RequestHead {
     pub mcp_method: Option<String>,
     /// Mcp-Name 镜像头（tools/call 等带 params.name 的请求带，可能 base64）。
     pub mcp_name: Option<String>,
+    /// 客户端是否希望复用当前 TCP 连接（HTTP/1.1 默认 true）。
+    pub keep_alive: bool,
 }
 
 /// 已完整收到的请求。head 在读取前的校验阶段用过；进入分发时只需要
@@ -458,9 +567,11 @@ fn read_bounded(
 /// 就是几百次系统调用）。
 fn read_http_head(
     stream: &mut TcpStream,
+    buffered: &mut Vec<u8>,
     deadline: Instant,
-) -> std::io::Result<(RequestHead, Vec<u8>)> {
-    let mut buf = Vec::with_capacity(4096);
+    first_request: bool,
+) -> std::io::Result<Option<RequestHead>> {
+    let mut buf = std::mem::take(buffered);
     let mut chunk = [0u8; 4096];
     let mut search_from = 0usize;
     let head_end = loop {
@@ -481,8 +592,19 @@ fn read_http_head(
                 "header too large",
             ));
         }
-        let n = read_bounded(stream, &mut chunk, deadline)?;
+        let n = match read_bounded(stream, &mut chunk, deadline) {
+            Ok(n) => n,
+            Err(e)
+                if !first_request && buf.is_empty() && e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         if n == 0 {
+            if !first_request && buf.is_empty() {
+                return Ok(None);
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "connection closed during header",
@@ -505,24 +627,25 @@ fn read_http_head(
         ));
     }
     // 头部结束符之后可能已经带进来一段 body 字节（整条请求常在一个 TCP
-    // 段里到齐）—— 交给 read_http_body，否则这些字节就被丢了。
-    let leftover = buf[(head_end + 4).min(buf.len())..].to_vec();
-    Ok((head, leftover))
+    // 段里到齐）—— 放回 buffered 交给 read_http_body，否则这些字节就被丢了。
+    *buffered = buf[(head_end + 4).min(buf.len())..].to_vec();
+    Ok(Some(head))
 }
 
 /// 校验通过后读取请求体。
 ///
-/// `leftover` 是 [`read_http_head`] 里头部结束符之后已经读到的字节
+/// `buffered` 是 [`read_http_head`] 里头部结束符之后已经读到的字节
 /// （整条请求常在一个 TCP 段里到齐）；不足的部分从流上继续读。
+/// 超出 Content-Length 的部分保留在 `buffered` 中供 Keep-Alive 下一请求使用。
 fn read_http_body(
     stream: &mut TcpStream,
     head: &RequestHead,
-    leftover: Vec<u8>,
+    buffered: &mut Vec<u8>,
     deadline: Instant,
 ) -> std::io::Result<HttpRequest> {
     let mut chunk = [0u8; 4096];
     // Content-Length 已在 read_http_head 里验证过 <= MAX_BODY_BYTES。
-    let mut body_bytes = leftover;
+    let mut body_bytes = std::mem::take(buffered);
     while body_bytes.len() < head.content_length {
         let take = chunk.len().min(head.content_length - body_bytes.len());
         let n = read_bounded(stream, &mut chunk[..take], deadline)?;
@@ -534,9 +657,9 @@ fn read_http_body(
         }
         body_bytes.extend_from_slice(&chunk[..n]);
     }
-    // 管道化（同一段里塞了两条请求）时丢弃超出 Content-Length 的部分，
-    // 保持「一次连接只处理一条请求」的既有语义。
-    body_bytes.truncate(head.content_length);
+    if body_bytes.len() > head.content_length {
+        *buffered = body_bytes.split_off(head.content_length);
+    }
 
     let body = String::from_utf8(body_bytes)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -569,9 +692,11 @@ pub fn parse_header(header: &str) -> Option<RequestHead> {
     let mut head = RequestHead {
         method: method.into(),
         path: path.into(),
+        keep_alive: version == "HTTP/1.1",
         ..RequestHead::default()
     };
     let mut length = None;
+    let mut conn_seen = false;
     for line in lines {
         if line.is_empty() {
             break;
@@ -603,6 +728,24 @@ pub fn parse_header(header: &str) -> Option<RequestHead> {
             }
             // Chunked requests are unsupported; never interpret them as CL bodies.
             "transfer-encoding" => return None,
+            "connection" => {
+                if conn_seen {
+                    return None;
+                }
+                conn_seen = true;
+                let has_close = value
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("close"));
+                let has_keep_alive = value
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("keep-alive"));
+                if version == "HTTP/1.1" {
+                    head.keep_alive = !has_close;
+                } else {
+                    head.keep_alive = has_keep_alive && !has_close;
+                }
+                continue;
+            }
             "mcp-protocol-version" => &mut head.protocol_version,
             "origin" => &mut head.origin,
             "mcp-method" => &mut head.mcp_method,
@@ -634,16 +777,18 @@ pub fn dispatch_rpc(body: &str) -> String {
     dispatch_rpc_http(body, &RequestHead::default()).1
 }
 
+/// 批量 JSON-RPC 请求的条数上限。
+const MAX_BATCH_LEN: usize = 64;
+
 /// 时代感知的 JSON-RPC 分发。返回 `(HTTP 状态码, 响应体)`。
 ///
+/// 支持单条 JSON-RPC 对象与 JSON-RPC 2.0 批量数组（`[...]`）。
 /// 时代由请求声明的协议版本决定（`MCP-Protocol-Version` 头优先，其次
 /// `_meta` 里的版本键；两者都在但不一致 → -32020）：
 ///   - modern（2026-07-28）：server/discover、未知方法 404、通知 202 空体；
-///   - legacy（2024-11-05 或未声明）：initialize 握手、200 + JSON-RPC 错误体。
-///
-/// 两种时代接受通知时均返回 202 空体，不生成 JSON-RPC 响应。
+///   - handshake（2024-11-05 / 2025-03-26 / 2025-06-18 / 2025-11-25）：
+///     initialize 握手、请求错误返回 200 + JSON-RPC 错误体；通知返回 202 空体。
 pub fn dispatch_rpc_http(body: &str, head: &RequestHead) -> (u16, String) {
-    stats::record_request();
     let error_status = if head.protocol_version.is_some() {
         400
     } else {
@@ -652,6 +797,7 @@ pub fn dispatch_rpc_http(body: &str, head: &RequestHead) -> (u16, String) {
     let envelope: Value = match serde_json::from_str(body) {
         Ok(value) => value,
         Err(_) => {
+            stats::record_request();
             return (
                 error_status,
                 encode(&protocol::error_response(
@@ -659,9 +805,42 @@ pub fn dispatch_rpc_http(body: &str, head: &RequestHead) -> (u16, String) {
                     protocol::PARSE_ERROR,
                     "parse error",
                 )),
-            )
+            );
         }
     };
+    if let Value::Array(items) = envelope {
+        if items.is_empty() || items.len() > MAX_BATCH_LEN {
+            stats::record_request();
+            return (
+                error_status,
+                encode(&protocol::error_response(
+                    &None,
+                    protocol::INVALID_REQUEST,
+                    "invalid JSON-RPC 2.0 batch request",
+                )),
+            );
+        }
+        let mut responses = Vec::with_capacity(items.len());
+        for item in &items {
+            let (status, resp_body) = dispatch_single_envelope(item, head, error_status);
+            if status != 202 || !resp_body.is_empty() {
+                responses.push(resp_body);
+            }
+        }
+        if responses.is_empty() {
+            return (202, String::new());
+        }
+        return (200, format!("[{}]", responses.join(",")));
+    }
+    dispatch_single_envelope(&envelope, head, error_status)
+}
+
+fn dispatch_single_envelope(
+    envelope: &Value,
+    head: &RequestHead,
+    error_status: u16,
+) -> (u16, String) {
+    stats::record_request();
     let valid_id = envelope
         .get("id")
         .is_none_or(|id| id.is_null() || id.is_string() || id.is_number());
@@ -716,6 +895,9 @@ pub fn dispatch_rpc_http(body: &str, head: &RequestHead) -> (u16, String) {
         .as_deref()
         .map(protocol::is_modern_version)
         .unwrap_or(false);
+    let structured = declared
+        .as_deref()
+        .is_some_and(protocol::supports_structured_content);
 
     // ---- modern 时代的镜像请求头校验（头/体不一致 → -32020）----
     // 规范要求 modern 客户端带 Mcp-Method / Mcp-Name 镜像头；这里只在头实际
@@ -795,6 +977,8 @@ pub fn dispatch_rpc_http(body: &str, head: &RequestHead) -> (u16, String) {
                     let mut result = serde_json::json!(content);
                     if is_error {
                         result["isError"] = serde_json::Value::Bool(true);
+                    } else if structured {
+                        result = protocol::with_structured_content(result);
                     }
                     protocol::ok_response(&id, protocol::with_result_type(result, modern))
                 }
@@ -966,6 +1150,10 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 ///
 /// Actual responses use with_cors only after an allowlisted Origin is parsed.
 pub fn http_response(status: u16, body: &str) -> String {
+    http_response_conn(status, body, false)
+}
+
+fn http_response_conn(status: u16, body: &str, keep_alive: bool) -> String {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -975,11 +1163,12 @@ pub fn http_response(status: u16, body: &str) -> String {
         405 => "Method Not Allowed",
         _ => "OK",
     };
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let mut s = String::with_capacity(body.len() + 256);
     s.push_str(&format!("HTTP/1.1 {} {}\r\n", status, reason));
     s.push_str("Content-Type: application/json\r\n");
     s.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    s.push_str("Connection: close\r\n");
+    s.push_str(&format!("Connection: {}\r\n", conn));
     s.push_str("\r\n");
     s.push_str(body);
     s

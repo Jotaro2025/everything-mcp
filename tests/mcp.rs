@@ -1069,7 +1069,7 @@ fn server_diagnostics_reports_server_state_without_arguments() {
     assert_eq!(v["server"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         v["server"]["protocol_versions"].as_array().unwrap().len(),
-        2
+        5
     );
     // 测试进程从未启用服务：bound_port 应为 None（listening=false）。
     assert_eq!(v["server"]["listening"], json!(false));
@@ -1377,8 +1377,22 @@ fn modern_discover_works_without_handshake() {
         &modern_head(),
     );
     assert_eq!(status, 200);
-    assert_eq!(resp["result"]["supportedVersions"][0], "2024-11-05");
-    assert_eq!(resp["result"]["supportedVersions"][1], "2026-07-28");
+    let versions: Vec<&str> = resp["result"]["supportedVersions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        versions,
+        vec![
+            "2024-11-05",
+            "2025-03-26",
+            "2025-06-18",
+            "2025-11-25",
+            "2026-07-28"
+        ]
+    );
 }
 
 #[test]
@@ -1397,7 +1411,13 @@ fn modern_unsupported_version_is_400_with_supported_list() {
     // data.supported 让客户端知道该退到哪个版本重试。
     assert_eq!(
         resp["error"]["data"]["supported"],
-        json!(["2024-11-05", "2026-07-28"])
+        json!([
+            "2024-11-05",
+            "2025-03-26",
+            "2025-06-18",
+            "2025-11-25",
+            "2026-07-28"
+        ])
     );
 }
 
@@ -2060,7 +2080,7 @@ fn http_post(port: u16, body: &str, extra_headers: &[(&str, &str)]) -> (String, 
     use std::net::TcpStream;
 
     let mut req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
     for (k, v) in extra_headers {
@@ -2127,7 +2147,14 @@ fn end_to_end_over_real_tcp() {
     );
     assert!(head.starts_with("HTTP/1.1 200"), "{}", head);
     let resp: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(resp["result"]["supportedVersions"][1], "2026-07-28");
+    assert_eq!(
+        resp["result"]["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
+        "2026-07-28"
+    );
     assert_eq!(resp["result"]["cacheScope"], "public");
 
     // modern tools/list：镜像头 + _meta 同版本，result 必须带 resultType 与
@@ -2343,4 +2370,243 @@ fn stats_tools_call_is_error_counts_as_err_not_ok() {
     assert_eq!(after.tools[idx].calls, before.tools[idx].calls + 1);
     assert_eq!(after.tools[idx].err, before.tools[idx].err + 1);
     assert_eq!(after.tools[idx].ok, before.tools[idx].ok);
+}
+
+#[test]
+fn intermediate_mcp_versions_are_accepted_in_handshake_and_headers() {
+    for ver in ["2025-03-26", "2025-06-18", "2025-11-25"] {
+        let init = protocol::make_initialize_result(&json!({ "protocolVersion": ver }));
+        assert_eq!(init["protocolVersion"], ver);
+        assert!(init.get("resultType").is_none());
+
+        let head = server::RequestHead {
+            protocol_version: Some(ver.into()),
+            ..Default::default()
+        };
+        let (status, resp) = dispatch_http(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, &head);
+        assert_eq!(status, 200, "version {ver} should not be rejected");
+        assert!(resp["result"].is_object());
+        assert!(resp["result"].get("resultType").is_none());
+    }
+}
+
+#[test]
+fn jsonrpc_batch_handles_mixed_notifications_and_empty_array() {
+    let (status, body) = server::dispatch_rpc_http("[]", &server::RequestHead::default());
+    assert_eq!(status, 200);
+    let err: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err["error"]["code"], protocol::INVALID_REQUEST);
+
+    let (status, body) = server::dispatch_rpc_http(
+        r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#,
+        &server::RequestHead::default(),
+    );
+    assert_eq!(status, 202);
+    assert!(body.is_empty());
+
+    let (status, body) = server::dispatch_rpc_http(
+        r#"[
+            {"jsonrpc":"2.0","id":1,"method":"ping"},
+            {"jsonrpc":"2.0","method":"notifications/initialized"},
+            {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+        ]"#,
+        &modern_head(),
+    );
+    assert_eq!(status, 200);
+    let arr: Value = serde_json::from_str(&body).unwrap();
+    let items = arr.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], 1);
+    assert_eq!(items[0]["result"]["resultType"], "complete");
+    assert_eq!(items[1]["id"], 2);
+    assert_eq!(items[1]["result"]["tools"].as_array().unwrap().len(), 8);
+}
+
+#[test]
+fn read_file_tail_lines_reads_end_and_rejects_start_line_conflict() {
+    let _g = STATS_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!("everything_mcp_tail_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sample.log");
+    std::fs::write(&file, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+    let path_str = file.to_string_lossy().into_owned();
+
+    let (status, resp) = dispatch_http(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": {
+                    "path": path_str,
+                    "tail_lines": 2,
+                    "line_numbers": true
+                }
+            }
+        })
+        .to_string(),
+        &server::RequestHead::default(),
+    );
+    assert_eq!(status, 200);
+    assert_ne!(resp["result"]["isError"], json!(true));
+    let meta: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["total_lines"], 5);
+    assert_eq!(meta["start_line"], 4);
+    assert_eq!(meta["lines_returned"], 2);
+    assert_eq!(meta["next_start_line"], Value::Null);
+    assert_eq!(
+        resp["result"]["content"][1]["text"].as_str().unwrap(),
+        "4 | line4\n5 | line5"
+    );
+
+    let (status, conflict) = dispatch_http(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": {
+                    "path": path_str,
+                    "start_line": 1,
+                    "tail_lines": 2
+                }
+            }
+        })
+        .to_string(),
+        &server::RequestHead::default(),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(conflict["error"]["code"], protocol::INVALID_PARAMS);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http_keep_alive_serves_multiple_requests_on_single_tcp_stream() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let _guard = SERVER_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    server::start("127.0.0.1", 0).unwrap();
+    let port = server::bound_port().unwrap();
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+
+    let body1 = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let req1 = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body1.len(),
+        body1
+    );
+    stream.write_all(req1.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    // Read first HTTP response by Content-Length without waiting for EOF.
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head1 = std::str::from_utf8(&buf[..head_end]).unwrap().to_string();
+    assert!(head1.contains("HTTP/1.1 200 OK"), "{head1}");
+    assert!(head1
+        .to_ascii_lowercase()
+        .contains("connection: keep-alive"));
+    let cl1: usize = head1
+        .lines()
+        .find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse().ok())
+        })
+        .unwrap();
+    let mut leftover = buf[head_end + 4..].to_vec();
+    while leftover.len() < cl1 {
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        leftover.extend_from_slice(&tmp[..n]);
+    }
+    let resp1: Value = serde_json::from_slice(&leftover[..cl1]).unwrap();
+    assert_eq!(resp1["id"], 1);
+
+    let body2 = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+    let req2 = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        body2.len(),
+        body2
+    );
+    stream.write_all(req2.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut rest = leftover[cl1..].to_vec();
+    stream.read_to_end(&mut rest).unwrap();
+    let raw2 = String::from_utf8(rest).unwrap();
+    let (head2, body_out2) = raw2.split_once("\r\n\r\n").unwrap();
+    assert!(head2.contains("HTTP/1.1 200 OK"), "{head2}");
+    assert!(head2.to_ascii_lowercase().contains("connection: close"));
+    let resp2: Value = serde_json::from_str(body_out2).unwrap();
+    assert_eq!(resp2["id"], 2);
+
+    server::stop();
+}
+
+#[test]
+fn structured_content_is_attached_for_2025_06_18_and_newer() {
+    let _g = STATS_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!("everything_mcp_sc_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sc.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+    let path_str = file.to_string_lossy().into_owned();
+
+    let call_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "read_file",
+            "arguments": { "path": path_str, "tail_lines": 1 }
+        }
+    })
+    .to_string();
+
+    for ver in ["2025-06-18", "2025-11-25", "2026-07-28"] {
+        let head = server::RequestHead {
+            protocol_version: Some(ver.into()),
+            ..Default::default()
+        };
+        let (status, resp) = dispatch_http(&call_body, &head);
+        assert_eq!(status, 200);
+        let sc = &resp["result"]["structuredContent"];
+        assert!(sc.is_object(), "missing structuredContent for {ver}");
+        assert_eq!(sc["total_lines"], 2);
+        assert_eq!(sc["lines_returned"], 1);
+        assert_eq!(sc["text"], "beta");
+    }
+
+    for ver in ["2024-11-05", "2025-03-26"] {
+        let head = server::RequestHead {
+            protocol_version: Some(ver.into()),
+            ..Default::default()
+        };
+        let (status, resp) = dispatch_http(&call_body, &head);
+        assert_eq!(status, 200);
+        assert!(
+            resp["result"].get("structuredContent").is_none(),
+            "unexpected structuredContent for {ver}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

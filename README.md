@@ -728,8 +728,10 @@ curl -X POST http://127.0.0.1:8285/ -H "Content-Type: application/json" -H "MCP-
 
 | 客户端形态             | 版本声明方式                                                       | 行为                                                                 |
 | ---------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| legacy（2024-11-05）   | `initialize` 握手，或不带任何版本信息                              | 200 + JSON-RPC 响应；未知方法 200 + `-32601`；通知 202 空体 |
-| modern（2026-07-28）   | `MCP-Protocol-Version` 请求头 + `_meta` 里的 `io.modelcontextprotocol/protocolVersion` | `server/discover` 可用；未知方法 404；通知 202 空体；头/体不一致 `-32020`；版本不支持 400 + `-32022`（`data.supported` 列出可用版本） |
+| 握手时代（`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`） | `initialize` 握手，或带 `MCP-Protocol-Version` 头 / 不带版本 | 200 + JSON-RPC 响应；未知方法 200 + `-32601`；通知 202 空体；`2025-06-18`+ `tools/call` 附带 `structuredContent` |
+| modern（`2026-07-28`） | `MCP-Protocol-Version` 请求头 + `_meta` 里的 `io.modelcontextprotocol/protocolVersion` | `server/discover` 可用；未知方法 404；通知 202 空体；头/体不一致 `-32020`；版本不支持 400 + `-32022`（`data.supported` 列出可用版本）；`tools/call` 附带 `structuredContent` |
+
+传输层同时支持 **JSON-RPC 2.0 批量请求**（请求数组 `[...]`，纯通知批量返回 `202` 空体）与 **HTTP/1.1 Keep-Alive** 连接复用。
 
 **`resultType`（2026-07-28）**：modern 时代的每个响应 result 都带
 `resultType: "complete"`（该修订版起规范 MUST，缺失会被客户端判为无效结果并

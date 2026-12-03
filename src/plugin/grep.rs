@@ -164,8 +164,51 @@ fn scan_text_budgeted(
     budget: &mut usize,
     scan: &mut ScanBudget,
 ) -> (usize, usize, bool) {
+    // Fast pre-check: when the pattern has no line-boundary anchors ('^'/'$'),
+    // a single whole-text scan skips 0-hit files without splitting into lines.
+    if !re.as_str().contains(['^', '$']) && !re.is_match(text) {
+        return (0, 0, false);
+    }
     let mut file_hits = 0usize;
     let mut clipped = 0usize;
+    if context_lines == 0 {
+        for (idx, line) in text.lines().enumerate() {
+            if idx % 256 == 0 && !scan.check() {
+                return (file_hits, clipped, true);
+            }
+            if !re.is_match(line) {
+                continue;
+            }
+            file_hits += 1;
+            if mode == OutputMode::FilesWithMatches {
+                return (1, 0, false);
+            }
+            if mode != OutputMode::Content {
+                continue;
+            }
+            let (piece, was_clipped) = read::clip_line(line);
+            if was_clipped {
+                clipped += 1;
+            }
+            let cost = piece.len() + path.len() + 8;
+            if cost > *budget {
+                return (file_hits, clipped, true);
+            }
+            *budget -= cost;
+            out.push(Hit {
+                path: path.to_string(),
+                line: idx + 1,
+                text: piece,
+                before: Vec::new(),
+                after: Vec::new(),
+            });
+            if out.len() >= head_limit {
+                return (file_hits, clipped, true);
+            }
+        }
+        return (file_hits, clipped, false);
+    }
+
     let lines: Vec<&str> = text.lines().collect();
     for (idx, &line) in lines.iter().enumerate() {
         if idx % 256 == 0 && !scan.check() {
@@ -266,6 +309,14 @@ pub fn grep(
         .case_insensitive(case_insensitive)
         .build()
         .map_err(|e| format!("invalid regex in 'pattern': {}", e))?;
+    let bytes_re = (!pattern.contains(['^', '$']))
+        .then(|| {
+            regex::bytes::RegexBuilder::new(pattern)
+                .case_insensitive(case_insensitive)
+                .build()
+                .ok()
+        })
+        .flatten();
 
     // 候选：递归子树 + filter，按修改时间倒序 —— 最近改动的文件先出结果，
     // 这与 agent 的直觉一致（刚改过的代码最可能是要找的）。
@@ -284,6 +335,7 @@ pub fn grep(
         .collect();
     Ok(scan_candidates_budgeted(
         &re,
+        bytes_re.as_ref(),
         candidates,
         candidates_truncated,
         &entries,
@@ -311,6 +363,7 @@ fn scan_candidates(
 ) -> GrepOutcome {
     scan_candidates_budgeted(
         re,
+        None,
         candidates,
         candidates_truncated,
         entries,
@@ -324,6 +377,7 @@ fn scan_candidates(
 #[allow(clippy::too_many_arguments)]
 fn scan_candidates_budgeted(
     re: &Regex,
+    bytes_re: Option<&regex::bytes::Regex>,
     candidates: usize,
     candidates_truncated: bool,
     entries: &[(String, bool)],
@@ -364,8 +418,8 @@ fn scan_candidates_budgeted(
             break;
         }
         // 二进制 / 超大 / 黑名单 / 读不了 —— 跳过这个文件，不中断整次搜索。
-        let text = match read::read_text_budgeted(path, scan) {
-            Ok(text) => text,
+        let raw = match read::read_raw(path, scan) {
+            Ok(raw) => raw,
             Err(error) => {
                 files_skipped += 1;
                 if error.code == read::ERR_BINARY_CONTENT {
@@ -376,6 +430,18 @@ fn scan_candidates_budgeted(
         };
         files_scanned += 1;
         // The shared budget charges every OS read, including binary sniffing.
+
+        if let Some(bre) = bytes_re.as_ref() {
+            let can_prefilter = !raw.starts_with(&[0xFF, 0xFE])
+                && !raw.starts_with(&[0xFE, 0xFF])
+                && ((re.as_str().is_ascii() && !re.as_str().contains('\\'))
+                    || core::str::from_utf8(raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw))
+                        .is_ok());
+            if can_prefilter && !bre.is_match(&raw) {
+                continue;
+            }
+        }
+        let (text, _) = read::decode_bytes_owned(raw);
 
         let (file_hits, clipped, stopped) = scan_text_budgeted(
             re,
@@ -471,6 +537,7 @@ mod tests {
         let mut scan = ScanBudget::new(6000, Duration::from_secs(5));
         let out = scan_candidates_budgeted(
             &re("TODO"),
+            None,
             4,
             false,
             &entries,

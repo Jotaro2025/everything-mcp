@@ -201,7 +201,22 @@ def main():
                 {"MCP-Protocol-Version": "2026-07-28"})
             check(status == 200 and result["result"]["resultType"] == "complete", str(result))
             check(len(result["result"]["tools"]) == 8, "tool count")
-        case("modern protocol and tool discovery", modern)
+            versions = rpc("server/discover", {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28"}},
+                {"MCP-Protocol-Version": "2026-07-28"})[2]["result"]["supportedVersions"]
+            for v in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]:
+                check(v in versions, f"missing protocol version {v}: {versions}")
+            batch_status, _, batch_resp = rpc("", envelope=[
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "read_file",
+                    "arguments": {"path": str(fixtures / "alpha.txt"), "tail_lines": 1},
+                    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}}
+            ], headers={"MCP-Protocol-Version": "2026-07-28"})
+            check(batch_status == 200 and isinstance(batch_resp, list) and len(batch_resp) == 2, str(batch_resp))
+            check("structuredContent" in batch_resp[1]["result"], str(batch_resp[1]))
+        case("modern protocol, batching, structuredContent and tail_lines", modern)
 
         def release_compatibility():
             data = success("grep", {**folder, "pattern": "needle"})
