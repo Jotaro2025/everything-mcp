@@ -218,12 +218,12 @@ pub(crate) fn load_stats_page(page: &LoadOptionsPage) -> *mut c_void {
         }
         // 9 行 = 8 个真实工具 + 1 个未知工具兜底行。兜底行也要显示：
         // 总调用次数对所有 9 个槽位求和，少画一行总数就对不上。
-        for i in 0..crate::plugin::stats::TOOL_SLOT_COUNT {
+        for (i, slot) in snap.tools.iter().enumerate() {
             let name = crate::plugin::stats::TOOL_NAMES
                 .get(i)
                 .copied()
                 .unwrap_or(labels.stats_unknown_tool);
-            let cells = stats_row_cells(&snap.tools[i], name);
+            let cells = stats_row_cells(slot, name);
             for (c, text) in cells.iter().enumerate() {
                 let style = if c == 0 { SS_LEFTNOWORDWRAP } else { SS_RIGHT };
                 create_static(
