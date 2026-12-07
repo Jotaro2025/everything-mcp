@@ -167,8 +167,10 @@ pub enum SortKey {
     Name,
     Path,
     Size,
+    Extension,
     DateModified,
     DateCreated,
+    DateAccessed,
 }
 
 impl SortKey {
@@ -178,8 +180,10 @@ impl SortKey {
             SortKey::Name => PROPERTY_TYPE_NAME,
             SortKey::Path => PROPERTY_TYPE_PATH,
             SortKey::Size => PROPERTY_TYPE_SIZE,
+            SortKey::Extension => PROPERTY_TYPE_EXTENSION,
             SortKey::DateModified => PROPERTY_TYPE_DATE_MODIFIED,
             SortKey::DateCreated => PROPERTY_TYPE_DATE_CREATED,
+            SortKey::DateAccessed => PROPERTY_TYPE_DATE_ACCESSED,
         }
     }
 
@@ -189,8 +193,10 @@ impl SortKey {
             SortKey::Name => "name",
             SortKey::Path => "path",
             SortKey::Size => "size",
+            SortKey::Extension => "extension",
             SortKey::DateModified => "modified",
             SortKey::DateCreated => "created",
+            SortKey::DateAccessed => "accessed",
         }
     }
 
@@ -200,10 +206,12 @@ impl SortKey {
             "" | "name" | "filename" => Some(SortKey::Name),
             "path" => Some(SortKey::Path),
             "size" | "filesize" => Some(SortKey::Size),
+            "ext" | "extension" => Some(SortKey::Extension),
             "modified" | "date_modified" | "datemodified" | "mtime" | "date" => {
                 Some(SortKey::DateModified)
             }
             "created" | "date_created" | "datecreated" | "ctime" => Some(SortKey::DateCreated),
+            "accessed" | "date_accessed" | "dateaccessed" | "atime" => Some(SortKey::DateAccessed),
             _ => None,
         }
     }
@@ -1208,5 +1216,18 @@ mod tests {
         EventSlot::take_and_close();
         // 槽位已空：再来信号是 no-op（不会去碰已关闭的句柄）。
         EventSlot::signal();
+    }
+
+    #[test]
+    fn sort_keys_accept_extension_and_date_accessed() {
+        assert_eq!(SortKey::parse("extension"), Some(SortKey::Extension));
+        assert_eq!(SortKey::parse("ext"), Some(SortKey::Extension));
+        assert_eq!(SortKey::parse("accessed"), Some(SortKey::DateAccessed));
+        assert_eq!(SortKey::parse("date_accessed"), Some(SortKey::DateAccessed));
+        assert_eq!(SortKey::Extension.property_type(), PROPERTY_TYPE_EXTENSION);
+        assert_eq!(
+            SortKey::DateAccessed.property_type(),
+            PROPERTY_TYPE_DATE_ACCESSED
+        );
     }
 }

@@ -75,10 +75,12 @@ pub fn shutting_down() -> bool {
 static CONN_THREADS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 static CONNECTIONS: Mutex<Vec<(usize, TcpStream)>> = Mutex::new(Vec::new());
 static NEXT_CONNECTION: AtomicUsize = AtomicUsize::new(1);
+static ACTIVE_REQUESTS: Mutex<Vec<(Value, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
 
 thread_local! {
     // Direct dispatch/tests have no HTTP lifecycle; cancellation belongs to a request.
     static REQUEST_SHUTDOWN: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    static REQUEST_CANCEL: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn request_cancelled() -> bool {
@@ -86,7 +88,52 @@ pub(crate) fn request_cancelled() -> bool {
         slot.borrow()
             .as_ref()
             .is_some_and(|s| s.load(Ordering::Acquire))
+    }) || REQUEST_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
     })
+}
+
+struct ActiveRequestGuard(Option<Value>);
+
+impl ActiveRequestGuard {
+    fn register(id: &Option<Value>) -> Self {
+        let Some(req_id) = id.as_ref().filter(|v| !v.is_null()).cloned() else {
+            return Self(None);
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        ACTIVE_REQUESTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((req_id.clone(), flag.clone()));
+        REQUEST_CANCEL.with(|slot| *slot.borrow_mut() = Some(flag));
+        Self(Some(req_id))
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        REQUEST_CANCEL.with(|slot| *slot.borrow_mut() = None);
+        if let Some(req_id) = self.0.take() {
+            let mut active = ACTIVE_REQUESTS.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = active.iter().rposition(|(id, _)| *id == req_id) {
+                active.swap_remove(pos);
+            }
+        }
+    }
+}
+
+fn cancel_active_request(request_id: &Value) {
+    if request_id.is_null() {
+        return;
+    }
+    let active = ACTIVE_REQUESTS.lock().unwrap_or_else(|p| p.into_inner());
+    for (id, flag) in active.iter() {
+        if id == request_id {
+            flag.store(true, Ordering::Release);
+        }
+    }
 }
 
 struct ConnectionGuard(usize);
@@ -454,6 +501,11 @@ fn handle_connection(
             let _ = stream.write_all(forbidden(&body).as_bytes());
             return Ok(());
         }
+        if let Some(body) = auth_error(req_head.authorization.as_deref()) {
+            let _ = stream
+                .write_all(with_cors(unauthorized(&body), req_head.origin.as_deref()).as_bytes());
+            return Ok(());
+        }
         if req_head.expect_continue
             && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
                 || stream.flush().is_err())
@@ -509,6 +561,8 @@ pub struct RequestHead {
     pub protocol_version: Option<String>,
     /// Origin 请求头（浏览器客户端带；用于防 DNS rebinding）。
     pub origin: Option<String>,
+    /// Authorization 请求头（可选 Bearer 鉴权）。
+    pub authorization: Option<String>,
     /// Mcp-Method 镜像头（modern 客户端必带，值应等于请求体的 method）。
     pub mcp_method: Option<String>,
     /// Mcp-Name 镜像头（tools/call 等带 params.name 的请求带，可能 base64）。
@@ -868,6 +922,7 @@ pub fn parse_header(header: &str) -> Option<RequestHead> {
             }
             "mcp-protocol-version" => &mut head.protocol_version,
             "origin" => &mut head.origin,
+            "authorization" => &mut head.authorization,
             "mcp-method" => &mut head.mcp_method,
             "mcp-name" => &mut head.mcp_name,
             _ => continue,
@@ -1054,6 +1109,11 @@ fn dispatch_single_envelope(
     // 两种协议的通知均不返回 JSON-RPC 响应。旧版的 200 + {jsonrpc, id:null}
     // 不是合法响应，会使 Codex/rmcp 在 initialized 阶段反序列化失败并断开。
     if is_notification {
+        if method == "notifications/cancelled" {
+            if let Some(req_id) = params.get("requestId") {
+                cancel_active_request(req_id);
+            }
+        }
         return (202, String::new());
     }
 
@@ -1092,6 +1152,7 @@ fn dispatch_single_envelope(
             }
             let idx = stats::tool_index(name);
             let t0 = std::time::Instant::now();
+            let _cancel_guard = ActiveRequestGuard::register(&id);
             let resp = match tools::dispatch(name, args) {
                 Ok((content, is_error)) => {
                     let mut result = serde_json::json!(content);
@@ -1278,6 +1339,7 @@ fn http_response_conn(status: u16, body: &str, keep_alive: bool) -> String {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -1318,7 +1380,7 @@ fn preflight_response(origin: &str) -> String {
     s.push_str("Vary: Origin\r\n");
     s.push_str("Access-Control-Allow-Methods: POST, OPTIONS\r\n");
     s.push_str(
-        "Access-Control-Allow-Headers: Content-Type, Accept, MCP-Protocol-Version, Mcp-Method, Mcp-Name\r\n",
+        "Access-Control-Allow-Headers: Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name\r\n",
     );
     s.push_str("Access-Control-Max-Age: 600\r\n");
     s.push_str("Connection: close\r\n");
@@ -1334,6 +1396,53 @@ pub fn ok_http_response(body: &str) -> String {
 /// 403 + JSON 响应体（Origin 校验拒绝时用）。
 pub fn forbidden(body: &str) -> String {
     http_response(403, body)
+}
+
+/// 401 + WWW-Authenticate: Bearer + JSON 响应体（Bearer 鉴权失败时用）。
+pub fn unauthorized(body: &str) -> String {
+    let mut s = String::with_capacity(body.len() + 192);
+    s.push_str("HTTP/1.1 401 Unauthorized\r\n");
+    s.push_str("WWW-Authenticate: Bearer\r\n");
+    s.push_str("Content-Type: application/json\r\n");
+    s.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    s.push_str("Connection: close\r\n\r\n");
+    s.push_str(body);
+    s
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = *a.get(i).unwrap_or(&0);
+        let bb = *b.get(i).unwrap_or(&0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
+}
+
+/// 校验可选的 Bearer 鉴权令牌。返回 `Some(错误响应体)` 表示应拒绝（401）。
+pub fn auth_error(authorization: Option<&str>) -> Option<String> {
+    let expected = crate::options::auth_token();
+    if expected.is_empty() {
+        return None;
+    }
+    let provided = authorization
+        .and_then(|v| {
+            let v = v.trim();
+            let (scheme, token) = v.split_once(' ')?;
+            if scheme.eq_ignore_ascii_case("bearer") {
+                Some(token.trim())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("");
+    if ct_eq(provided.as_bytes(), expected.as_bytes()) {
+        return None;
+    }
+    let resp = protocol::error_response(&None, protocol::INVALID_REQUEST, "unauthorized");
+    Some(encode(&resp))
 }
 
 pub fn bad_request(reason: &str) -> String {

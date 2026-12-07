@@ -1187,4 +1187,47 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn perf_grep_prefilter_and_stream_scan() {
+        let root = std::env::temp_dir().join(format!("emcp-perf-grep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut payload = String::with_capacity(64 * 1024);
+        for i in 0..1000 {
+            payload.push_str(&format!(
+                "plain log entry number {i} without target keyword\n"
+            ));
+        }
+        let mut entries = Vec::new();
+        for i in 0..20 {
+            let p = root.join(format!("file_{i:02}.log"));
+            if i == 19 {
+                let mut last = payload.clone();
+                last.push_str("NEEDLE_PERF_HIT_HERE\n");
+                std::fs::write(&p, &last).unwrap();
+            } else {
+                std::fs::write(&p, &payload).unwrap();
+            }
+            entries.push((p.to_string_lossy().into_owned(), false));
+        }
+
+        let t0 = std::time::Instant::now();
+        let out = scan_candidates(
+            &build_re("NEEDLE_PERF_HIT_HERE", false),
+            entries.len(),
+            false,
+            &entries,
+            OutputMode::Content,
+            100,
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(out.files_with_matches, 1);
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "grep scan_candidates took too long: {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -55,7 +55,7 @@ fn initialize_result_announces_protocol_version_and_tools_capability() {
 }
 
 #[test]
-fn tools_list_contains_eight_tools_with_required_params() {
+fn tools_list_contains_nine_tools_with_required_params() {
     let list = protocol::make_tools_list(protocol::GlobalSearchMode::Deny);
     let tools = list["tools"].as_array().expect("tools must be an array");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -69,7 +69,8 @@ fn tools_list_contains_eight_tools_with_required_params() {
             "read_file",
             "grep",
             "search_everywhere",
-            "server_diagnostics"
+            "server_diagnostics",
+            "folder_summary"
         ]
     );
 
@@ -115,7 +116,15 @@ fn tools_list_contains_eight_tools_with_required_params() {
     assert_eq!(props["sort"]["default"], "name");
     assert_eq!(
         props["sort"]["enum"],
-        json!(["name", "path", "size", "modified", "created"])
+        json!([
+            "name",
+            "path",
+            "size",
+            "extension",
+            "modified",
+            "created",
+            "accessed"
+        ])
     );
     // 这些新参数都不进 required —— 缺省即可用。
     assert!(!required
@@ -991,10 +1000,10 @@ fn dispatch_ping_returns_empty_result() {
 }
 
 #[test]
-fn dispatch_tools_list_returns_eight_tools() {
+fn dispatch_tools_list_returns_nine_tools() {
     let resp = dispatch(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     let list = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(list.len(), 8);
+    assert_eq!(list.len(), 9);
 }
 
 #[test]
@@ -1081,11 +1090,11 @@ fn server_diagnostics_reports_server_state_without_arguments() {
         .as_str()
         .unwrap()
         .contains("plugin.log"));
-    // 每工具统计覆盖 8 个真实工具 + 1 个未知兜底行（与 total_calls 的求和
+    // 每工具统计覆盖 9 个真实工具 + 1 个未知兜底行（与 total_calls 的求和
     // 范围一致 —— 少列一行总数就对不上）。
     let tools = v["stats"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
-    assert_eq!(tools[8]["name"], "(unknown)");
+    assert_eq!(tools.len(), 10);
+    assert_eq!(tools[9]["name"], "(unknown)");
 }
 
 #[test]
@@ -1516,7 +1525,7 @@ fn modern_tools_list_result_carries_result_type() {
     );
     assert_eq!(status, 200);
     assert_eq!(resp["result"]["resultType"], "complete");
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 9);
 }
 
 #[test]
@@ -1525,7 +1534,7 @@ fn legacy_tools_list_has_no_result_type() {
     // 客户端按桥接规则把缺失当作 complete。
     let resp = dispatch(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     assert!(resp["result"].get("resultType").is_none());
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 9);
 }
 
 #[test]
@@ -2137,7 +2146,7 @@ fn end_to_end_over_real_tcp() {
     assert!(head.starts_with("HTTP/1.1 200"), "{}", head);
     let resp: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(resp["id"], 7);
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 9);
 
     // modern discover：不握手，_meta 带版本。
     let (head, body) = http_post(
@@ -2169,7 +2178,7 @@ fn end_to_end_over_real_tcp() {
     assert_eq!(resp["result"]["resultType"], "complete");
     assert_eq!(resp["result"]["ttlMs"], json!(protocol::TOOLS_LIST_TTL_MS));
     assert_eq!(resp["result"]["cacheScope"], "public");
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 9);
     // 清单里应当能看到新工具，且按现有顺序排在最后。
     let names: Vec<&str> = resp["result"]["tools"]
         .as_array()
@@ -2299,6 +2308,8 @@ fn stats_classifies_three_tool_outcomes() {
 fn stats_record_call_accumulates_per_tool() {
     use everything_mcp::stats;
 
+    let _g = STATS_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+
     // 测试进程关掉磁盘刷盘，别把测试计数写进用户真实的 stats.jsonl。
     stats::set_flush_enabled(false);
     let before = stats::snapshot();
@@ -2419,7 +2430,7 @@ fn jsonrpc_batch_handles_mixed_notifications_and_empty_array() {
     assert_eq!(items[0]["id"], 1);
     assert_eq!(items[0]["result"]["resultType"], "complete");
     assert_eq!(items[1]["id"], 2);
-    assert_eq!(items[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(items[1]["result"]["tools"].as_array().unwrap().len(), 9);
 }
 
 #[test]
@@ -2702,4 +2713,142 @@ fn chunked_transfer_encoding_and_expect_100_continue_over_real_tcp() {
     assert_eq!(parsed2["id"], 78);
 
     server::stop();
+}
+
+#[test]
+fn bearer_auth_rejects_missing_or_wrong_token_and_allows_valid_token() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let _guard = SERVER_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    everything_mcp::set_auth_token("secret-token-123");
+    server::start("127.0.0.1", 0).unwrap();
+    let port = server::bound_port().unwrap();
+
+    let send_req = |auth_header: Option<&str>| -> (String, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let auth_line = auth_header
+            .map(|h| format!("Authorization: {h}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (h, b) = raw.split_once("\r\n\r\n").unwrap();
+        (h.to_string(), b.to_string())
+    };
+
+    let (h1, _) = send_req(None);
+    assert!(h1.contains("HTTP/1.1 401 Unauthorized"), "{h1}");
+    assert!(h1.contains("WWW-Authenticate: Bearer"), "{h1}");
+
+    let (h2, _) = send_req(Some("Bearer wrong-token"));
+    assert!(h2.contains("HTTP/1.1 401 Unauthorized"), "{h2}");
+
+    let (h3, b3) = send_req(Some("Bearer secret-token-123"));
+    assert!(h3.contains("HTTP/1.1 200 OK"), "{h3}");
+    let parsed: Value = serde_json::from_str(&b3).unwrap();
+    assert_eq!(parsed["id"], 1);
+
+    everything_mcp::set_auth_token("");
+    server::stop();
+}
+
+#[test]
+fn notifications_cancelled_returns_202_empty_body() {
+    let req = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42,"reason":"user cancelled"}}"#;
+    let (status, body) = server::dispatch_rpc_http(req, &server::RequestHead::default());
+    assert_eq!(status, 202);
+    assert!(body.is_empty(), "{body}");
+}
+
+#[test]
+fn read_file_char_offset_pages_overlong_line() {
+    let _g = STATS_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+    const MAX_LINE_CHARS: usize = 16_384;
+    let dir = std::env::temp_dir().join(format!("emcp-charoff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("long.txt");
+    let total = MAX_LINE_CHARS + 500;
+    let content: String = "a"
+        .repeat(MAX_LINE_CHARS)
+        .chars()
+        .chain("b".repeat(500).chars())
+        .collect();
+    assert_eq!(content.len(), total);
+    std::fs::write(&path, &content).unwrap();
+
+    let req1 = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "read_file",
+            "arguments": { "path": path.to_str().unwrap(), "char_offset": 0 }
+        }
+    });
+    let resp1: Value = serde_json::from_str(&server::dispatch_rpc(&req1.to_string())).unwrap();
+    let meta1: Value =
+        serde_json::from_str(resp1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta1["clipped_lines"], 1);
+
+    let req2 = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "read_file",
+            "arguments": {
+                "path": path.to_str().unwrap(),
+                "char_offset": MAX_LINE_CHARS
+            }
+        }
+    });
+    let resp2: Value = serde_json::from_str(&server::dispatch_rpc(&req2.to_string())).unwrap();
+    let meta2: Value =
+        serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta2["clipped_lines"], 0);
+    assert_eq!(meta2["char_offset"], MAX_LINE_CHARS);
+    assert_eq!(
+        resp2["result"]["content"][1]["text"].as_str().unwrap(),
+        "b".repeat(500)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn folder_summary_validates_args_before_touching_everything() {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "folder_summary",
+            "arguments": { "folder": "relative/path" }
+        }
+    });
+    let resp: Value = serde_json::from_str(&server::dispatch_rpc(&req.to_string())).unwrap();
+    assert_eq!(resp["error"]["code"], protocol::INVALID_PARAMS);
+
+    let req2 = json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+            "name": "folder_summary",
+            "arguments": { "folder": "C:\\Windows", "top_extensions": 0 }
+        }
+    });
+    let resp2: Value = serde_json::from_str(&server::dispatch_rpc(&req2.to_string())).unwrap();
+    assert_eq!(resp2["error"]["code"], protocol::INVALID_PARAMS);
 }

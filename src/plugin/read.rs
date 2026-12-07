@@ -446,9 +446,23 @@ fn decode_ansi(raw: &[u8], code_page: u32) -> Option<String> {
 ///
 /// grep 也要用，所以是 `pub(crate)`。
 pub(crate) fn clip_line(line: &str) -> (String, bool) {
-    match line.char_indices().nth(MAX_LINE_CHARS) {
-        Some((idx, _)) => (line[..idx].to_string(), true),
-        None => (line.to_string(), false),
+    slice_line(line, 0)
+}
+
+/// 从 `char_offset`（0 起字符偏移）起取最多 [`MAX_LINE_CHARS`] 个字符。
+pub(crate) fn slice_line(line: &str, char_offset: usize) -> (String, bool) {
+    let start_byte = if char_offset == 0 {
+        0
+    } else {
+        match line.char_indices().nth(char_offset) {
+            Some((idx, _)) => idx,
+            None => return (String::new(), false),
+        }
+    };
+    let rest = &line[start_byte..];
+    match rest.char_indices().nth(MAX_LINE_CHARS) {
+        Some((idx, _)) => (rest[..idx].to_string(), true),
+        None => (rest.to_string(), false),
     }
 }
 
@@ -610,6 +624,16 @@ struct Window {
 /// `max_lines` 必须 ≥ 1 —— 调用方（[`read_file`] / MCP 层）负责校验，
 /// 这里不做「0 = 不限」这种第二含义。
 fn build_window(text: &str, start_line: usize, max_lines: usize, line_numbers: bool) -> Window {
+    build_window_with_offset(text, start_line, max_lines, line_numbers, 0)
+}
+
+fn build_window_with_offset(
+    text: &str,
+    start_line: usize,
+    max_lines: usize,
+    line_numbers: bool,
+    char_offset: usize,
+) -> Window {
     let start = start_line.saturating_sub(1);
     let mut out = String::new();
     let mut count = 0;
@@ -625,7 +649,7 @@ fn build_window(text: &str, start_line: usize, max_lines: usize, line_numbers: b
             truncated = true;
             continue;
         }
-        let (piece, was_clipped) = clip_line(line);
+        let (piece, was_clipped) = slice_line(line, char_offset);
         let prefix = if line_numbers {
             format!("{} | ", idx + 1)
         } else {
@@ -664,6 +688,17 @@ pub fn read_file(
     max_lines: usize,
     line_numbers: bool,
 ) -> Result<FileContent, ReadError> {
+    read_file_window(path, start_line, max_lines, line_numbers, 0)
+}
+
+/// 读取文件内容并支持每行按字符偏移切片（用于超长单行/压缩文件分段读取）。
+pub fn read_file_window(
+    path: &str,
+    start_line: usize,
+    max_lines: usize,
+    line_numbers: bool,
+    char_offset: usize,
+) -> Result<FileContent, ReadError> {
     let path = validate_path(path).map_err(|m| ReadError::new(ERR_INVALID_ARGUMENT, m))?;
     if max_lines == 0 || max_lines > MAX_MAX_LINES {
         return Err(ReadError::new(
@@ -686,7 +721,7 @@ pub fn read_file(
     let size = raw.len() as u64;
     let (text, encoding) = decode_bytes_owned(raw);
 
-    let window = build_window(&text, start_line, max_lines, line_numbers);
+    let window = build_window_with_offset(&text, start_line, max_lines, line_numbers, char_offset);
     Ok(FileContent {
         path,
         size,
@@ -1225,5 +1260,31 @@ mod tests {
         let sub_window = read_file(&p, 2, 2, true).unwrap();
         assert_eq!(sub_window.text, "2 | second line\n3 | third line");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn perf_read_file_tail_ring_buffer_scales_cleanly() {
+        let root = std::env::temp_dir().join(format!("emcp-perf-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let p = root.join("large.log");
+        let mut buf = String::with_capacity(2_200_000);
+        for i in 0..40_000 {
+            buf.push_str(&format!(
+                "2026-12-07T10:00:00Z INFO worker line={i} payload=abcdef0123456789\n"
+            ));
+        }
+        std::fs::write(&p, &buf).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let res = read_file_tail(p.to_str().unwrap(), 200, true).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(res.total_lines, 40_000);
+        assert_eq!(res.lines_returned, 200);
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "read_file_tail took too long: {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

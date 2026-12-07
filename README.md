@@ -20,10 +20,8 @@ Context Protocol）接口暴露给 LLM（如 Claude Desktop、Cursor 等）使�
   「配置」），专治「知道文件叫什么、不知道它在哪个共享里」。
 - **图形设置页** —— Everything 选项对话框内直接配置启用开关、绑定地址、端口、
   全局搜索档位，改动点「应用」即时生效，无需重启 Everything。
-- **MCP HTTP（POST JSON-RPC）** —— 默认监听 `127.0.0.1:8285`；客户端对 `/`（或 `/mcp`）发 **POST**，一次请求一条 JSON-RPC 响应。**不实现 SSE**，`GET` 返回 **405**（见「已知限制」）。
-- **双时代 MCP 协议** —— 同一端点同时服务两代客户端：2024-11-05（`initialize`
-  握手）与 2026-07-28（逐请求 `_meta` 版本声明 + `server/discover`）。版本不支持
-  时返回 `-32022` 并附可用版本列表，老客户端行为完全不变。
+- **MCP HTTP（POST JSON-RPC）** —— 默认监听 `127.0.0.1:8285`；客户端对 `/`（或 `/mcp`）发 **POST**，支持 HTTP/1.1 Keep-Alive 连接复用、分块传输（`Transfer-Encoding: chunked`）、`Expect: 100-continue` 与 JSON-RPC 2.0 批量请求。**不实现 SSE**，`GET` 返回 **405**（见「已知限制」）。
+- **多时代 MCP 协议** —— 同一端点同时服务多代客户端：`2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`（`initialize` 握手，`2025-06-18` 起 `tools/call` 附带 `structuredContent`）与 `2026-07-28`（逐请求 `_meta` 版本声明 + `server/discover`）；支持 `ping` 与 `notifications/cancelled` 协同取消。版本不支持时返回 `-32022` 并附可用版本列表。
 - **入参校验与路径规范化** —— `folder` 在触达 Everything 之前统一去包裹引号、
   正斜杠转反斜杠、折叠重复反斜杠、去尾斜杠；非法路径返回带范例的
   `INVALID_PARAMS`，而不是静默返回 0 结果。
@@ -766,12 +764,9 @@ Everything 主程序之前，因此非法入参绝不会变成一次真实搜索
   （`readOnlyHint` / `destructiveHint`），confirm 弹窗由 MCP 客户端实现；只有
   deny 档在服务端硬拒。服务端无法强制客户端弹确认 —— 这是 MCP 注解机制的
   固有边界。
-- **传输是简单的一次一请求 HTTP**：每连接单请求（`Connection: close`）、无
-  SSE 长连接通道、无 GET 通知流（405）。并发上限 64，超出直接 503。单机
-  回环 + 串行调用的 MCP 客户端足够；不要把它当高并发 Web 服务用。
+- **传输是短请求/应答型 HTTP**：支持 HTTP/1.1 Keep-Alive 连接复用（空闲 15 秒）、`Transfer-Encoding: chunked` 与 `Expect: 100-continue`，但不提供 SSE 长连接通道或 GET 通知流（405）。并发上限 64，超出直接 503。
 - **HTTP 服务器默认只服务本机**。绑定地址默认回环；带非 localhost `Origin`
-  头的请求一律 403（防 DNS rebinding）。若你主动绑到 `0.0.0.0`，局域网可达且
-  **无鉴权**——见上文「绑定与凭据边界」。远程公开暴露不在设计目标内。
+  头的请求一律 403（防 DNS rebinding）。若主动绑到 `0.0.0.0`，建议在 `Plugins.ini` 的 `[everything_mcp64.dll]`（或 `32`）段配置 `mcp_auth_token=<token>` 启用 Bearer 鉴权（未配置时无鉴权）。远程公开暴露不在设计目标内。
 - **只处理文本**。`read_file` 拒绝二进制内容（按扩展名与内容双重嗅探），
   行长超 16 KiB 截断；`grep` 同样跳过二进制文件与超过 8 MiB 的文件。
 
@@ -782,7 +777,7 @@ Everything 主程序之前，因此非法入参绝不会变成一次真实搜索
 
 浏览器从白名单本机来源访问时，预检及实际成功/错误响应均精确回显
 `Access-Control-Allow-Origin`，并带 `Vary: Origin`。HTTP 拒绝冲突长度、
-非法请求行、分块请求和不完整正文；JSON-RPC 严格校验请求信封。
+非法请求行和不完整正文；JSON-RPC 严格校验请求信封（含单条与批量请求）。
 
 ### 调试
 

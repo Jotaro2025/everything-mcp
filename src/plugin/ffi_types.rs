@@ -118,8 +118,10 @@ pub mod db_event {
 pub const PROPERTY_TYPE_NAME: i32 = 0;
 pub const PROPERTY_TYPE_PATH: i32 = 1;
 pub const PROPERTY_TYPE_SIZE: i32 = 2;
+pub const PROPERTY_TYPE_EXTENSION: i32 = 3;
 pub const PROPERTY_TYPE_DATE_MODIFIED: i32 = 5;
 pub const PROPERTY_TYPE_DATE_CREATED: i32 = 6;
+pub const PROPERTY_TYPE_DATE_ACCESSED: i32 = 7;
 
 /// 主程序配置大小显示风格常量（来自 everything_plugin.h）。
 /// SIZE_STANDARD_JEDEC = 0 是默认二进制风格（KB/MB/GB）。

@@ -24,12 +24,14 @@ an **MCP (Model Context Protocol)** server for LLMs (Claude Desktop, Cursor, …
   mode are configurable in Everything's own options dialog; clicking Apply
   takes effect immediately, without restarting Everything.
 - **MCP HTTP (POST JSON-RPC)** — listens on `127.0.0.1:8285` by default.
-  Clients **POST** one JSON-RPC request to `/` (or `/mcp`) and get one JSON
-  response. **No SSE**; `GET` returns **405** (see Known limitations).
-- **Dual-era MCP protocol** — one endpoint serves both client generations:
-  2024-11-05 (`initialize` handshake) and 2026-07-28 (per-request `_meta`
-  protocol version + `server/discover`). Unsupported versions get `-32022`
-  with the supported list; legacy client behavior is completely unchanged.
+  Clients **POST** JSON-RPC single or batch requests to `/` (or `/mcp`), with
+  HTTP/1.1 Keep-Alive reuse, `Transfer-Encoding: chunked`, and `Expect: 100-continue`.
+  **No SSE**; `GET` returns **405** (see Known limitations).
+- **Multi-era MCP protocol** — one endpoint serves `2024-11-05`, `2025-03-26`,
+  `2025-06-18`, `2025-11-25` (`initialize` handshake; `structuredContent` from
+  `2025-06-18` onward), and `2026-07-28` (per-request `_meta` protocol version +
+  `server/discover`), plus `ping` and `notifications/cancelled`. Unsupported versions
+  get `-32022` with the supported list.
 - **Input validation & path normalization** — `folder` is de-quoted,
   slash-unified, backslash-collapsed and trailing-slash-trimmed before it ever
   reaches Everything; invalid paths come back as `INVALID_PARAMS` with

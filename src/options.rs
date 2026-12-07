@@ -60,6 +60,7 @@ const KEY_ENABLED: &[u8] = b"mcp_enabled\0";
 const KEY_PORT: &[u8] = b"mcp_port\0";
 const KEY_BIND: &[u8] = b"mcp_bind\0";
 const KEY_GLOBAL_SEARCH: &[u8] = b"mcp_global_search\0";
+const KEY_AUTH_TOKEN: &[u8] = b"mcp_auth_token\0";
 
 /// 设置页控件 ID（页面内唯一即可；IDOK/IDCANCEL 在父对话框，不会冲突）。
 const ID_ENABLED: i32 = 1;
@@ -173,6 +174,8 @@ struct OptionsState {
     port: u16,
     /// 全局搜索档位（search_everywhere 的策略）。
     global_search: GlobalSearchMode,
+    /// 可选的 HTTP Bearer 鉴权令牌（空串表示不校验）。
+    auth_token: String,
     /// 当前实际在监听的 (bind, port)；None 表示未监听。
     /// 用于判断 Apply 时是否需要重启服务。
     running: Option<(String, u16)>,
@@ -193,6 +196,7 @@ impl Default for OptionsState {
             bind: DEFAULT_BIND.to_string(),
             port: DEFAULT_PORT,
             global_search: GlobalSearchMode::default(),
+            auth_token: String::new(),
             running: None,
         }
     }
@@ -211,18 +215,35 @@ pub fn settings_snapshot() -> (bool, String, u16) {
     (st.enabled, st.bind.clone(), st.port)
 }
 
+/// 当前可选的 Bearer 鉴权令牌；空串表示未启用鉴权。
+pub fn auth_token() -> String {
+    state().auth_token.clone()
+}
+
+/// 设置 Bearer 鉴权令牌（供测试与运行时更新使用）。
+pub fn set_auth_token(token: &str) {
+    state().auth_token = token.trim().to_string();
+}
+
 // ============================================================
 // 对外入口 —— 由 lib.rs 的 everything_plugin_proc 分发
 // ============================================================
 
 /// PM_START：载入读到的设置并应用（启用则启动监听，否则保持关闭）。
-pub fn init(enabled: bool, bind: String, port: u16, global_search: GlobalSearchMode) {
+pub fn init(
+    enabled: bool,
+    bind: String,
+    port: u16,
+    global_search: GlobalSearchMode,
+    auth_token: String,
+) {
     {
         let mut st = state();
         st.enabled = enabled;
         st.bind = bind;
         st.port = port;
         st.global_search = global_search;
+        st.auth_token = auth_token.trim().to_string();
     }
     apply();
 }
@@ -749,6 +770,8 @@ pub fn save_settings(data: *mut c_void) -> *mut c_void {
     if let Some(f) = host.set_setting_string {
         let bind = cstr_bytes(&st.bind);
         unsafe { f(data, KEY_BIND.as_ptr(), bind.as_ptr()) };
+        let token = cstr_bytes(&st.auth_token);
+        unsafe { f(data, KEY_AUTH_TOKEN.as_ptr(), token.as_ptr()) };
     }
 
     diag::write(&format!(

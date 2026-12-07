@@ -489,8 +489,8 @@ fn build_tools_list(mode: GlobalSearchMode) -> Value {
                         },
                         "sort": {
                             "type": "string",
-                            "enum": ["name", "path", "size", "modified", "created"],
-                            "description": "Sort key for the results. 'modified'/'created' sort by file time, 'size' by byte size. Default: 'name'.",
+                            "enum": ["name", "path", "size", "extension", "modified", "created", "accessed"],
+                            "description": "Sort key for the results. 'modified'/'created'/'accessed' sort by file time, 'size' by byte size, 'extension' by file extension. Default: 'name'.",
                             "default": "name"
                         },
                         "descending": {
@@ -631,7 +631,7 @@ fn build_tools_list(mode: GlobalSearchMode) -> Value {
             },
             {
                 "name": "read_file",
-                "description": "Read one text file, optionally a window of lines. Companion to search_in_folder: search to locate, read_file to read. 'path' must be absolute and point at a single existing file — no wildcards (use search_in_folder) and no folders (folder error suggests list_folder); files above 8 MiB are refused. Returns whole lines from 'start_line' (1-based), at most 'max_lines' (default 2000, max 4000), always within a 128 KiB text budget — whichever bites first, never mid-line. Response carries 'total_lines', 'lines_returned' and 'next_start_line' (pass it back as 'start_line'; stop when null). 'truncated' means content remains beyond the window; lines over 16384 chars are cut separately and counted in 'clipped_lines'. 'encoding' reports detected encoding ('utf-8', 'utf-16le', 'utf-16be', 'ansi', 'utf-8-lossy'). Never returned: private keys and credential bundles (id_rsa*/id_ed25519, .env, .netrc, .git-credentials, credentials.json, *.pem/*.key/*.p12/*.pfx/*.kdbx, .git/objects); that denylist is not configurable. Binary is rejected by extension and by content (NUL byte or >30% non-printable bytes in first 4 KiB); text formats (.json/.xml/.svg/.log/.csv/.md/.dat) are not blocked by extension. Failures carry 'error' plus 'code' (INVALID_ARGUMENT, NOT_FOUND, PATH_IS_DIRECTORY, PATH_DENIED, BINARY_CONTENT, TOO_LARGE, READ_FAILED). This does not search contents: use grep for matching lines, or search_in_folder with 'content:\"...\"' for documents.",
+                "description": "Read one text file (whole lines, 128 KiB window budget, 8 MiB file limit). 'path' must be absolute to a single file (no wildcards — use search_in_folder; folders suggest list_folder). Reads from 'start_line' (1-based) up to 'max_lines' (default 2000, max 4000) or 'tail_lines' for the end; 'next_start_line' pages forward until null. 'clipped_lines' counts lines cut at 16384 chars (use 'char_offset' for long lines). 'encoding' reports 'utf-8'/'utf-16le'/'utf-16be'/'ansi'/'utf-8-lossy'. A denylist blocks keys/credentials (.env, id_rsa*, *.pem/*.key, .git/objects) and binary files (NUL or >30% non-printable); text formats (.json/.xml/.svg/.log/.csv/.md/.dat) are allowed. Errors return 'error' + 'code' (INVALID_ARGUMENT, NOT_FOUND, PATH_IS_DIRECTORY, PATH_DENIED, BINARY_CONTENT, TOO_LARGE, READ_FAILED). Use grep for matching lines or search_in_folder with 'content:' for docs.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -661,6 +661,12 @@ fn build_tools_list(mode: GlobalSearchMode) -> Value {
                             "description": "Read the last N lines (1..4000, 128 KiB cap). Conflicts with 'start_line'.",
                             "minimum": 1,
                             "maximum": 4000
+                        },
+                        "char_offset": {
+                            "type": "integer",
+                            "description": "0-based char offset per line (default 0) for overlong lines. Conflicts with 'tail_lines'.",
+                            "default": 0,
+                            "minimum": 0
                         }
                     },
                     "required": ["path"]
@@ -732,15 +738,57 @@ fn build_tools_list(mode: GlobalSearchMode) -> Value {
     if let Some(arr) = result["tools"].as_array_mut() {
         arr.push(search_everywhere_entry(mode));
         arr.push(diagnostics_entry());
+        arr.push(folder_summary_entry());
     }
     result
+}
+
+/// folder_summary 的工具条目 —— 按扩展名、数量、总大小汇总目录概览。
+fn folder_summary_entry() -> Value {
+    serde_json::json!({
+        "name": "folder_summary",
+        "description": "Summarize a folder from the Everything index: total items, file/folder counts, total bytes, newest modified time, and top extensions (up to 10000 items).",
+        "annotations": {
+            "title": "Folder Summary",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": { "type": "string", "description": "Absolute or UNC folder path." },
+                "exclude": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Terms to exclude."
+                },
+                "top_extensions": {
+                    "type": "integer",
+                    "description": "Max extensions (1..50, default 15).",
+                    "default": 15,
+                    "minimum": 1,
+                    "maximum": 50
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Timeout ms (1..300000).",
+                    "default": 10000,
+                    "minimum": 1,
+                    "maximum": 300000u64
+                }
+            },
+            "required": ["folder"]
+        }
+    })
 }
 
 /// server_diagnostics 的工具条目 —— 纯静态：无参数、只读，不做任何查询。
 fn diagnostics_entry() -> Value {
     serde_json::json!({
         "name": "server_diagnostics",
-        "description": "Return server self-diagnostics before asking the user: supported MCP protocol versions; whether the HTTP server is listening and on which port ('listening': false means it was never enabled or Apply failed, e.g. a busy port); the global-search policy; whether the Everything journal log directory exists (the prerequisite for index_changes; missing means journal_log is off in Everything > Tools > Options > Index > Journal > Log changes); the plugin diagnostic log path (%LOCALAPPDATA%\\everything-mcp\\plugin.log); and lifetime per-tool call stats (a tool that always errs is a strong hint). Read-only and argument-free; it touches no database and no filesystem beyond those two log paths.",
+        "description": "Return server self-diagnostics: supported MCP versions, listening state and port, global-search policy, journal_log directory status (for index_changes), diagnostic log path (%LOCALAPPDATA%\\everything-mcp\\plugin.log), and per-tool call stats. Read-only and argument-free.",
         "annotations": {
             "title": "Server Diagnostics",
             "readOnlyHint": true,

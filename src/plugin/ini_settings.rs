@@ -28,6 +28,8 @@ pub struct PersistedSettings {
     /// 数字时为 None；越界值不在这里管，交给 `GlobalSearchMode::from_int`
     /// 归到默认档。
     pub global_search: Option<i32>,
+    /// 可选的 HTTP Bearer 鉴权令牌（`mcp_auth_token`）。为空或缺失时不启用。
+    pub auth_token: Option<String>,
 }
 
 /// 读持久化设置：先 `%APPDATA%\Everything\Plugins.ini`（app_data=1 时主程序
@@ -138,6 +140,7 @@ fn parse_section(content: &str) -> Option<PersistedSettings> {
     let mut port: Option<u16> = None;
     let mut bind: Option<String> = None;
     let mut global_search: Option<i32> = None;
+    let mut auth_token: Option<String> = None;
 
     for line in content.lines() {
         let line = line.trim();
@@ -166,6 +169,9 @@ fn parse_section(content: &str) -> Option<PersistedSettings> {
                 }
             }
             "mcp_global_search" => global_search = value.parse::<i32>().ok(),
+            "mcp_auth_token" if !value.is_empty() => {
+                auth_token = Some(value.to_string());
+            }
             _ => {}
         }
     }
@@ -176,6 +182,7 @@ fn parse_section(content: &str) -> Option<PersistedSettings> {
         port,
         bind,
         global_search,
+        auth_token,
     })
 }
 

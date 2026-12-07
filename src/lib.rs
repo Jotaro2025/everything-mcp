@@ -27,6 +27,7 @@ mod options;
 mod plugin;
 mod stats_page;
 
+pub use options::set_auth_token;
 /// 暴露统计模块给 tests/ 下的集成测试（验证三类结果分类）。
 /// 运行期仍走 plugin::stats 内部路径，这里只是再导出一份。
 pub use plugin::stats;
@@ -145,21 +146,29 @@ unsafe fn everything_plugin_proc_impl(msg: u32, data: *mut c_void) -> *mut c_voi
             let mut port_raw = read_setting_int(data, "mcp_port\0", 8285);
             let mut bind = read_setting_string(data, "mcp_bind\0", "127.0.0.1\0");
             let mut global_raw = read_setting_int(data, "mcp_global_search\0", 0);
+            let mut auth_token = read_setting_string(data, "mcp_auth_token\0", "\0");
 
             // host 在 PM_START 读不到插件自己的设置（返回默认值，原因见
-            // plugin::ini_settings 文档）。host 说未启用时，用自己解析的
+            // plugin::ini_settings 文档）。host 说未启用或未读到令牌时，用自己解析的
             // Plugins.ini 兜底 —— 否则选项对话框启用后一重启就失效。
-            if !enabled {
+            if !enabled || auth_token.is_empty() {
                 if let Some(p) = plugin::ini_settings::read_persisted() {
-                    enabled = p.enabled;
-                    if let Some(port) = p.port {
-                        port_raw = port as i32;
+                    if !enabled {
+                        enabled = p.enabled;
+                        if let Some(port) = p.port {
+                            port_raw = port as i32;
+                        }
+                        if let Some(b) = p.bind {
+                            bind = b;
+                        }
+                        if let Some(g) = p.global_search {
+                            global_raw = g;
+                        }
                     }
-                    if let Some(b) = p.bind {
-                        bind = b;
-                    }
-                    if let Some(g) = p.global_search {
-                        global_raw = g;
+                    if auth_token.is_empty() {
+                        if let Some(t) = p.auth_token {
+                            auth_token = t;
+                        }
                     }
                 }
             }
@@ -173,11 +182,12 @@ unsafe fn everything_plugin_proc_impl(msg: u32, data: *mut c_void) -> *mut c_voi
             let global_search =
                 mcp::protocol::GlobalSearchMode::from_int(global_raw as i64).unwrap_or_default();
             plugin::diag::write(&format!(
-                "PM_START: enabled={} port={} bind={} global_search={}",
+                "PM_START: enabled={} port={} bind={} global_search={} auth_enabled={}",
                 enabled,
                 port,
                 bind,
-                global_search.as_str()
+                global_search.as_str(),
+                !auth_token.is_empty()
             ));
 
             Host::debug("everything_mcp: PM_START");
@@ -204,7 +214,7 @@ unsafe fn everything_plugin_proc_impl(msg: u32, data: *mut c_void) -> *mut c_voi
 
             // 载入设置并应用：启用则启动监听，否则保持关闭。
             // 之后用户在设置页的改动也走同一条应用路径（options::apply）。
-            options::init(enabled, bind, port, global_search);
+            options::init(enabled, bind, port, global_search, auth_token);
 
             abi_ok()
         }

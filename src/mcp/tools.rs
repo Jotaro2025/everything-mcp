@@ -424,6 +424,7 @@ pub fn dispatch(name: &str, args: &Value) -> Result<ToolOutput, (i32, String)> {
         "grep" => tool_grep(args),
         "search_everywhere" => tool_search_everywhere(args),
         "server_diagnostics" => tool_server_diagnostics(args),
+        "folder_summary" => tool_folder_summary(args),
         other => Err((
             INVALID_PARAMS,
             format!(
@@ -495,6 +496,7 @@ fn tool_server_diagnostics(_args: &Value) -> Result<ToolOutput, (i32, String)> {
             "enabled": enabled,
             "bind": bind,
             "configured_port": configured_port,
+            "auth_enabled": !crate::options::auth_token().is_empty(),
         },
         "global_search": {
             "mode": mode.as_str(),
@@ -893,14 +895,23 @@ fn tool_read_file(args: &Value) -> Result<ToolOutput, (i32, String)> {
     }
 
     let line_numbers = bool_arg(args, "line_numbers", false)?;
+    let char_offset = usize_arg(args, "char_offset", 0, usize::MAX as u64)?;
+    if tail_lines.is_some() && char_offset > 0 {
+        return Err((
+            INVALID_PARAMS,
+            "'char_offset' cannot be combined with 'tail_lines'".into(),
+        ));
+    }
 
     let read_result = match tail_lines {
         Some(n) => plugin::read::read_file_tail(&path, n, line_numbers),
-        None => plugin::read::read_file(&path, start_line, max_lines, line_numbers),
+        None => {
+            plugin::read::read_file_window(&path, start_line, max_lines, line_numbers, char_offset)
+        }
     };
     match read_result {
         Ok(c) => {
-            let meta = serde_json::to_string_pretty(&json!({
+            let mut meta_val = json!({
                 "path": c.path,
                 "size": c.size,
                 "total_lines": c.total_lines,
@@ -911,8 +922,12 @@ fn tool_read_file(args: &Value) -> Result<ToolOutput, (i32, String)> {
                 "clipped_lines": c.clipped_lines,
                 "encoding": c.encoding,
                 "line_numbers": c.line_numbers,
-            }))
-            .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".into());
+            });
+            if char_offset > 0 {
+                meta_val["char_offset"] = json!(char_offset);
+            }
+            let meta = serde_json::to_string_pretty(&meta_val)
+                .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".into());
             Ok((content_meta_and_body(&meta, &c.text), false))
         }
         Err(e) => {
@@ -1082,6 +1097,140 @@ fn tool_grep(args: &Value) -> Result<ToolOutput, (i32, String)> {
             Ok((content_text(&text), false))
         }
         Err(e) => Ok((content_text(&format!("grep error: {}", e)), true)),
+    }
+}
+
+const FOLDER_SUMMARY_SAMPLE_MAX: usize = 10_000;
+const FOLDER_SUMMARY_DEFAULT_TOP_EXT: usize = 15;
+const FOLDER_SUMMARY_MAX_TOP_EXT: usize = 50;
+
+fn summarize_items(
+    results: &[plugin::search::SearchResult],
+    top_extensions: usize,
+) -> (usize, usize, u64, Option<String>, Vec<Value>) {
+    use std::collections::HashMap;
+    let mut files_count = 0usize;
+    let mut folders_count = 0usize;
+    let mut total_file_bytes = 0u64;
+    let mut newest_modified: Option<&str> = None;
+    let mut ext_stats: HashMap<String, (usize, u64)> = HashMap::new();
+
+    for item in results {
+        if let Some(m) = item.modified.as_deref() {
+            if newest_modified.is_none_or(|cur| m > cur) {
+                newest_modified = Some(m);
+            }
+        }
+        if item.is_folder {
+            folders_count += 1;
+            continue;
+        }
+        files_count += 1;
+        total_file_bytes = total_file_bytes.saturating_add(item.size);
+        let ext = item
+            .name
+            .rsplit_once('.')
+            .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+            .map(|(_, ext)| format!(".{}", ext.to_ascii_lowercase()))
+            .unwrap_or_else(|| "(no ext)".to_string());
+        let entry = ext_stats.entry(ext).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(item.size);
+    }
+
+    let mut ext_list: Vec<(String, usize, u64)> = ext_stats
+        .into_iter()
+        .map(|(ext, (cnt, bytes))| (ext, cnt, bytes))
+        .collect();
+    ext_list.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ext_list.truncate(top_extensions);
+    let top_exts = ext_list
+        .into_iter()
+        .map(|(ext, count, bytes)| {
+            json!({
+                "extension": ext,
+                "count": count,
+                "total_bytes": bytes,
+            })
+        })
+        .collect();
+
+    (
+        files_count,
+        folders_count,
+        total_file_bytes,
+        newest_modified.map(str::to_string),
+        top_exts,
+    )
+}
+
+/// `folder_summary`：按扩展名、文件/文件夹数与总大小汇总目录概览。
+fn tool_folder_summary(args: &Value) -> Result<ToolOutput, (i32, String)> {
+    let folder = require_folder(args)?;
+    let excludes = exclude_arg(args)?;
+    let top_extensions = usize_arg(
+        args,
+        "top_extensions",
+        FOLDER_SUMMARY_DEFAULT_TOP_EXT as u64,
+        FOLDER_SUMMARY_MAX_TOP_EXT as u64,
+    )?;
+    if top_extensions == 0 || top_extensions > FOLDER_SUMMARY_MAX_TOP_EXT {
+        return Err((
+            INVALID_PARAMS,
+            format!(
+                "'top_extensions' must be between 1 and {}; received {}",
+                FOLDER_SUMMARY_MAX_TOP_EXT, top_extensions
+            ),
+        ));
+    }
+    let timeout_ms = timeout_arg(args, 10_000)?;
+    let query = combine_query("", &excludes);
+    let options = plugin::search::SearchOptions {
+        scope: plugin::search::SearchScope::Recursive,
+        match_case: false,
+        match_whole_word: false,
+        sort: plugin::search::SortKey::DateModified,
+        descending: true,
+    };
+
+    match plugin::search::search_in_folder(
+        &folder,
+        &query,
+        0,
+        FOLDER_SUMMARY_SAMPLE_MAX,
+        timeout_ms,
+        options,
+    ) {
+        Ok(outcome) => {
+            let sampled = outcome.results.len();
+            let (files_count, folders_count, total_file_bytes, newest_modified, top_exts) =
+                summarize_items(&outcome.results, top_extensions);
+            let mut payload = json!({
+                "folder": folder,
+                "exclude": excludes,
+                "total_items": outcome.total,
+                "sampled_items": sampled,
+                "truncated": outcome.total > sampled,
+                "files_count": files_count,
+                "folders_count": folders_count,
+                "total_file_bytes": total_file_bytes,
+                "newest_modified": newest_modified,
+                "top_extensions": top_exts,
+            });
+            if outcome.total == 0 {
+                if let Some(w) = folder_warning(&folder) {
+                    payload["folder_warning"] = json!(w);
+                }
+            }
+            let text = serde_json::to_string_pretty(&payload)
+                .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".into());
+            Ok((content_text(&text), false))
+        }
+        Err(e) => Ok((content_text(&format!("folder_summary error: {}", e)), true)),
     }
 }
 
@@ -1519,5 +1668,54 @@ mod tests {
         assert!(e.1.contains("modified"), "{}", e.1);
         let e = sort_arg(&json!({ "sort": 3 })).unwrap_err();
         assert_eq!(e.0, INVALID_PARAMS);
+    }
+
+    #[test]
+    fn summarize_items_aggregates_counts_bytes_and_top_extensions() {
+        let results = vec![
+            plugin::search::SearchResult {
+                name: "src".into(),
+                path: "D:\\repo\\src".into(),
+                is_folder: true,
+                size: 0,
+                modified: Some("2026-12-01T00:00:00Z".into()),
+                created: None,
+            },
+            plugin::search::SearchResult {
+                name: "main.rs".into(),
+                path: "D:\\repo\\src\\main.rs".into(),
+                is_folder: false,
+                size: 1000,
+                modified: Some("2026-12-05T12:00:00Z".into()),
+                created: None,
+            },
+            plugin::search::SearchResult {
+                name: "lib.rs".into(),
+                path: "D:\\repo\\src\\lib.rs".into(),
+                is_folder: false,
+                size: 2000,
+                modified: Some("2026-12-03T00:00:00Z".into()),
+                created: None,
+            },
+            plugin::search::SearchResult {
+                name: "README.md".into(),
+                path: "D:\\repo\\README.md".into(),
+                is_folder: false,
+                size: 500,
+                modified: None,
+                created: None,
+            },
+        ];
+        let (files, folders, bytes, newest, top_exts) = summarize_items(&results, 2);
+        assert_eq!(files, 3);
+        assert_eq!(folders, 1);
+        assert_eq!(bytes, 3500);
+        assert_eq!(newest.as_deref(), Some("2026-12-05T12:00:00Z"));
+        assert_eq!(top_exts.len(), 2);
+        assert_eq!(top_exts[0]["extension"], ".rs");
+        assert_eq!(top_exts[0]["count"], 2);
+        assert_eq!(top_exts[0]["total_bytes"], 3000);
+        assert_eq!(top_exts[1]["extension"], ".md");
+        assert_eq!(top_exts[1]["count"], 1);
     }
 }
