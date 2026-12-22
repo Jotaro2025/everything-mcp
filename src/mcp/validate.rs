@@ -8,6 +8,27 @@
 /// 缺 folder 参数时的错误消息（顺便告诉调用方期望的格式）。
 pub const MISSING_FOLDER_MSG: &str = "missing 'folder': expected an absolute path like 'C:\\Users\\me\\project' or a UNC path like '\\\\server\\share'";
 
+/// pattern / filter / exclude 等搜索输入的字节上限。
+///
+/// Everything 查询与正则编译的成本随输入长度增长，1 MiB 请求体里
+/// 塞一条 900 KiB 的 pattern 没有任何合法用途 —— 8 KiB 对最复杂的
+/// 手写查询也绰绰有余。超限直接报 INVALID_PARAMS，且错误消息只报
+/// 长度不回显原文（回显本身就是响应放大）。
+pub const MAX_INPUT_BYTES: usize = 8 * 1024;
+
+/// 校验单个搜索输入的长度。`field` 是参数名（pattern/filter/exclude）。
+pub fn check_input_len(field: &str, value: &str) -> Result<(), String> {
+    if value.len() > MAX_INPUT_BYTES {
+        return Err(format!(
+            "'{}' is too long: {} bytes (limit {} bytes) — narrow the search instead of sending a longer expression",
+            field,
+            value.len(),
+            MAX_INPUT_BYTES
+        ));
+    }
+    Ok(())
+}
+
 /// 规范化并校验 folder 参数。
 ///
 /// 依次处理：去首尾空白与成对包裹引号 → 拒空/控制字符/内部引号/通配符 →
@@ -30,6 +51,36 @@ pub fn normalize_folder(input: &str) -> Result<String, String> {
             input
         ));
     }
+    // 长路径前缀归一化：\\?\C:\proj → C:\proj、\\?\UNC\srv\share →
+    // \\srv\share。Everything 索引里存的是普通形态，前缀原样拼进
+    // 搜索语法只会 0 命中；剥掉既兼容 LLM 的拼写，又让后面的
+    // 通配符检查不被前缀里的 '?' 误伤。\\?\Volume{GUID}\ 与
+    // \\?\ 后跟其它形态一律拒绝（fail-closed）。
+    let owned: String;
+    let s = if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        // get() 切片：rest 以多字节字符开头时按字节切会 panic。
+        if rest
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
+        {
+            owned = format!(r"\\{}", &rest[4..]);
+        } else if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            owned = rest.to_string();
+        } else {
+            return Err(format!(
+                "folder must be an absolute path like 'C:\\Users\\me\\project' or a UNC path like '\\\\server\\share'; received {:?}",
+                input
+            ));
+        }
+        owned.as_str()
+    } else {
+        s
+    };
     if s.contains('"') {
         return Err(format!(
             "folder must not contain double quotes (they would break the search syntax); received {:?}",
@@ -45,6 +96,34 @@ pub fn normalize_folder(input: &str) -> Result<String, String> {
 
     // 统一分隔符：Windows 接受正斜杠，Everything 的路径语法用反斜杠。
     let unified = s.replace('/', "\\");
+
+    // 设备命名空间不是文件夹：\\.\pipe\... 在 UNC 分支里会被当成
+    // server="." 的共享，必须先拦。
+    if unified.starts_with(r"\\.\") {
+        return Err(format!(
+            "folder must be an absolute path like 'C:\\Users\\me\\project' or a UNC path like '\\\\server\\share' (device paths are not folders); received {:?}",
+            input
+        ));
+    }
+    // 备用数据流语法：盘符冒号之外出现 ':' 即流拼写
+    // （C:\proj::$DATA、\\srv\share:stream）。folder 是字面路径，
+    // 流名拼进搜索语法只会静默 0 命中或指向非索引内容，拒绝。
+    // 非盘符/UNC 形态（如相对路径）不在此拦，交给后面的绝对路径
+    // 校验给出更贴切的报错。
+    let bytes = unified.as_bytes();
+    let stream_colon = if unified.starts_with(r"\\") {
+        unified.contains(':')
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        unified[2..].contains(':')
+    } else {
+        false
+    };
+    if stream_colon {
+        return Err(format!(
+            "folder must not contain NTFS alternate-data-stream syntax (':' beyond the drive letter); received {:?}",
+            input
+        ));
+    }
 
     if let Some(rest) = unified.strip_prefix("\\\\") {
         // UNC：保留前导双反斜杠，折叠其余连续反斜杠。
@@ -115,8 +194,10 @@ pub fn normalize_folder(input: &str) -> Result<String, String> {
 
 /// 校验 pattern（Everything 搜索语法）并去掉首尾空白。
 ///
-/// 空 pattern 合法 —— 表示列出文件夹下全部条目。这里只挡控制字符。
+/// 空 pattern 合法 —— 表示列出文件夹下全部条目。这里挡控制字符与
+/// 超长输入（[`MAX_INPUT_BYTES`]）。
 pub fn validate_pattern(input: &str) -> Result<String, String> {
+    check_input_len("pattern", input)?;
     let p = input.trim();
     if p.chars().any(|c| c.is_control()) {
         return Err(format!(
@@ -287,4 +368,63 @@ pub fn validate_global_excludes(terms: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_folder_rejects_ads_and_device_paths() {
+        for bad in [
+            r"C:\proj::$DATA",
+            r"C:\proj\sub:hidden",
+            r"\\server\share:stream",
+            r"\\.\pipe\evil",
+            r"\\.\C:\proj",
+            "//./pipe/evil",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\proj",
+        ] {
+            assert!(normalize_folder(bad).is_err(), "{bad} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn normalize_folder_keeps_normal_and_unc_paths() {
+        // 正常盘符路径、UNC 文件夹（已索引共享是合法场景）不误伤。
+        assert_eq!(
+            normalize_folder(r"C:\Users\me\project").unwrap(),
+            r"C:\Users\me\project"
+        );
+        assert_eq!(
+            normalize_folder(r"\\server\share\docs").unwrap(),
+            r"\\server\share\docs"
+        );
+        assert_eq!(
+            normalize_folder("//server/share").unwrap(),
+            r"\\server\share"
+        );
+        // 长路径前缀归一化成索引里的普通形态。
+        assert_eq!(
+            normalize_folder(r"\\?\C:\Users\me\project").unwrap(),
+            r"C:\Users\me\project"
+        );
+        assert_eq!(
+            normalize_folder(r"\\?\UNC\server\share\docs").unwrap(),
+            r"\\server\share\docs"
+        );
+    }
+
+    #[test]
+    fn pattern_length_is_capped() {
+        let ok = "a".repeat(MAX_INPUT_BYTES);
+        assert!(validate_pattern(&ok).is_ok());
+        let too_long = "a".repeat(MAX_INPUT_BYTES + 1);
+        let err = validate_pattern(&too_long).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        // 错误消息不回显超长原文。
+        assert!(err.len() < 300, "{}", err.len());
+        assert!(check_input_len("filter", &too_long).is_err());
+        assert!(check_input_len("exclude", &ok).is_ok());
+    }
 }

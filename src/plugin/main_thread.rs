@@ -21,7 +21,7 @@
 //! 调用路径与 etp_server.c 完全一致。
 
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -116,7 +116,26 @@ pub fn invoke_c(func: TaskFn, ctx: *mut c_void) -> Result<(), String> {
 }
 
 pub fn invoke_until(func: TaskFn, ctx: *mut c_void, deadline: Instant) -> Result<(), String> {
-    if crate::mcp::server::shutting_down() || Instant::now() >= deadline {
+    invoke_until_cancellable(func, ctx, deadline, None)
+}
+
+/// 同 [`invoke_until`]，但额外接受一个取消标志。
+///
+/// 取消只对**还在排队**的任务生效（取回槽位、返回错误）；任务一旦被
+/// 主线程取走执行，就必须等它跑完 —— ctx 的所有权在它手里，提前返回
+/// 会让调用方释放主线程正在用的内存。content_indexing 的 stop() 靠这个
+/// 避免与 worker 互等：stop 在主线程 join worker，worker 若卡在等主线程
+/// 执行排队任务，两边就只能等 deadline 到期（最长 15 s）才解开。
+pub fn invoke_until_cancellable(
+    func: TaskFn,
+    ctx: *mut c_void,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if crate::mcp::server::shutting_down()
+        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        || Instant::now() >= deadline
+    {
         return Err("main-thread invocation cancelled or timed out".into());
     }
     let caller_tid = unsafe { GetCurrentThreadId() };
@@ -151,26 +170,45 @@ pub fn invoke_until(func: TaskFn, ctx: *mut c_void, deadline: Instant) -> Result
         }
     }
 
-    super::diag::verbose(&format!(
-        "invoke_c: caller_tid={} hwnd=0x{:x}",
-        caller_tid, hwnd
-    ));
+    if super::diag::verbose_enabled() {
+        super::diag::verbose(&format!(
+            "invoke_c: caller_tid={} hwnd=0x{:x}",
+            caller_tid, hwnd
+        ));
+    }
 
-    wait_for_completion(done, deadline)
+    wait_for_completion(done, deadline, cancel)
 }
 
-fn wait_for_completion(done: Arc<Completion>, deadline: Instant) -> Result<(), String> {
+fn wait_for_completion(
+    done: Arc<Completion>,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    // 超时后任务仍在主线程执行时只记一次日志：等待本身不能放弃
+    // （ctx 所有权在任务手里，见 invoke_until_cancellable 文档），
+    // 但挂死必须可诊断，而不是无声地把工作线程钉死。
+    let mut logged_overrun = false;
     loop {
         let finished = done.done.lock().unwrap_or_else(|p| p.into_inner());
         if *finished {
             return Ok(());
         }
         drop(finished);
-        if crate::mcp::server::shutting_down() || Instant::now() >= deadline {
+        if crate::mcp::server::shutting_down()
+            || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || Instant::now() >= deadline
+        {
             // A running task retains ownership of ctx until it signals completion.
             // Only a task still queued can be reclaimed.
             if try_reclaim(&done).is_some() {
                 return Err("main-thread invocation cancelled or timed out".into());
+            }
+            if !logged_overrun {
+                logged_overrun = true;
+                super::diag::write(
+                    "invoke_c: deadline/cancel reached but main-thread task is already running — waiting for it to finish (ctx ownership)",
+                );
             }
         }
         let finished = done.done.lock().unwrap_or_else(|p| p.into_inner());
@@ -198,10 +236,12 @@ pub unsafe extern "system" fn wnd_proc(
     if msg == WM_INVOKE {
         let cur_tid = unsafe { GetCurrentThreadId() };
         let install_tid = INSTALL_TID.load(Ordering::SeqCst);
-        super::diag::verbose(&format!(
-            "wnd_proc: WM_INVOKE cur_tid={} install_tid={}",
-            cur_tid, install_tid
-        ));
+        if super::diag::verbose_enabled() {
+            super::diag::verbose(&format!(
+                "wnd_proc: WM_INVOKE cur_tid={} install_tid={}",
+                cur_tid, install_tid
+            ));
+        }
 
         // 取出任务（Take 语义：取出即清空槽位）。
         let task = {
@@ -244,7 +284,7 @@ pub fn install_on_main_thread() -> Result<(), String> {
     let install_tid = unsafe { GetCurrentThreadId() };
     INSTALL_TID.store(install_tid, Ordering::Release);
 
-    let host = Host::get();
+    let host = Host::get().ok_or("host not initialized (PM_INIT not received)")?;
 
     let register = host
         .os_register_class
@@ -337,7 +377,22 @@ mod tests {
             ctx: core::ptr::null_mut(),
             done: done.clone(),
         });
-        assert!(wait_for_completion(done, Instant::now()).is_err());
+        assert!(wait_for_completion(done, Instant::now(), None).is_err());
+        assert!(PENDING_TASK.lock().unwrap().is_none());
+
+        // 取消标志同样能取回排队任务，不必等 deadline —— 这是
+        // content_indexing::stop 在主线程 join worker 时避免互等的关键。
+        // （与上面共用一个测试函数：PENDING_TASK 是全局槽位，
+        // 拆成两个测试并行跑会互踩。）
+        let done = Arc::new(Completion::default());
+        *PENDING_TASK.lock().unwrap() = Some(PendingTask {
+            func: unused_task,
+            ctx: core::ptr::null_mut(),
+            done: done.clone(),
+        });
+        let cancel = AtomicBool::new(true);
+        let far = Instant::now() + Duration::from_secs(60);
+        assert!(wait_for_completion(done, far, Some(&cancel)).is_err());
         assert!(PENDING_TASK.lock().unwrap().is_none());
 
         // Once the callback takes the task, expiry must not release its ctx.
@@ -345,7 +400,7 @@ mod tests {
         let worker_done = done.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            tx.send(wait_for_completion(worker_done, Instant::now()))
+            tx.send(wait_for_completion(worker_done, Instant::now(), None))
                 .unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());

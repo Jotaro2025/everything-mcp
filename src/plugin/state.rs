@@ -74,7 +74,7 @@ pub unsafe fn ensure_query() -> Result<DbQueryHandle, String> {
         return Ok(q);
     }
 
-    let host = Host::get();
+    let host = Host::get().ok_or("host not initialized (PM_INIT not received)")?;
 
     let db = if let Some(d) = load_db() {
         d
@@ -108,7 +108,16 @@ pub unsafe fn ensure_query() -> Result<DbQueryHandle, String> {
 
 /// 在 PM_START 时调用：只做自检，不创建 db/query（见模块文档）。
 pub fn create() -> PluginState {
-    let host = Host::get();
+    // PM_START 正常在 PM_INIT 之后到达；host 表缺失时只警告不 panic
+    // （panic=abort 下 panic 会带走宿主），搜索路径会各自 fail-closed。
+    let Some(host) = Host::get() else {
+        super::diag::write(
+            "WARNING: host table not initialized at PM_START — search calls will fail",
+        );
+        return PluginState {
+            shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+    };
     // 搜索的真正依赖是主线程 marshal 基础设施（os_register_class /
     // os_create_window）—— os_thread_create 在本插件的实现里从未被调用
     // （旧警告指向了不存在的依赖，误导排查）。
@@ -147,19 +156,21 @@ pub unsafe fn destroy() {
 /// Must run on the host main thread with no other DB caller (HOST_LOCK held,
 /// or every request drained during plugin shutdown).
 pub unsafe fn release_query() {
+    // host 表缺失时句柄不可能存在（ensure_query 需要 host 才能创建），
+    // 但仍把槽位清零，保持幂等；绝不 panic（见 Host::get 文档）。
     let host = Host::get();
 
     // swap 取走即清空：即使 db_query_destroy 缺失，句柄也不再被后续
     // 搜索复用（那是已随插件停止而失效的指针）。
     let q = QUERY_HANDLE.swap(0, Ordering::AcqRel);
     if q != 0 {
-        if let Some(destroy) = host.db_query_destroy {
+        if let Some(destroy) = host.and_then(|h| h.db_query_destroy) {
             destroy(q as DbQueryHandle);
         }
     }
     let d = DB_HANDLE.swap(0, Ordering::AcqRel);
     if d != 0 {
-        if let Some(release) = host.db_release {
+        if let Some(release) = host.and_then(|h| h.db_release) {
             release(d as DbHandle);
         }
     }

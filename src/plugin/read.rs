@@ -88,6 +88,15 @@ fn recheck_open_path(file: &std::fs::File, display_path: &str) -> Result<(), Rea
             display_path,
         ));
     }
+    // 符号链接/挂载点指向备用数据流时，最终路径会带流后缀 ——
+    // 流内容不是索引里的那个文件，一律拒绝（与 validate_path 同口径）。
+    if has_stream_or_device_syntax(&final_path) {
+        return Err(ReadError::at(
+            ERR_PATH_DENIED,
+            sensitive::denied_message(display_path),
+            display_path,
+        ));
+    }
     Ok(())
 }
 
@@ -190,16 +199,54 @@ pub struct FileContent {
     pub text: String,
 }
 
+/// 路径是否带备用数据流（ADS）或设备命名空间语法。
+///
+/// 盘符冒号（`C:`，含 `\\?\C:` 长路径前缀之后的那一个）是唯一合法
+/// 冒号；其余任何 `:` 都是流语法（`id_rsa::$DATA`、`.env:hidden`）
+/// —— 黑名单按本体名判定能拦住敏感文件，但普通文件的附属流同样
+/// 不是索引里的正文，且流拼写是绕过一切按名检查的通用手法，
+/// 因此整体拒绝。`\\.\`（及 `//./`）是 Win32 设备命名空间
+/// （`\\.\pipe\...`、`\\.\PhysicalDrive0`），不是文件，一律拒绝。
+///
+/// UNC 本身不在此列：grep 读已索引网络共享上的候选文件走
+/// [`read_raw`]，路径来自索引而非调用方拼写；调用方直接给的
+/// UNC 由 [`validate_path`] 拒绝。
+pub(crate) fn has_stream_or_device_syntax(path: &str) -> bool {
+    let unified = path.replace('/', "\\");
+    if unified.starts_with(r"\\.\") {
+        return true;
+    }
+    let rest = unified.strip_prefix(r"\\?\").unwrap_or(unified.as_str());
+    rest.bytes()
+        .enumerate()
+        .any(|(i, b)| b == b':' && !(i == 1 && rest.as_bytes()[0].is_ascii_alphabetic()))
+}
+
 /// 校验路径：必须是绝对的单个文件路径。
 ///
 /// `pub` 是为了让 MCP 层在调用 [`read_file`] 之前先跑一遍，把「相对路径 /
 /// 通配符 / 控制字符」这类纯入参问题报成 INVALID_PARAMS —— 与 folder 参数的
 /// 处理一致。`read_file` 内部也会再校验一次（幂等）。
 ///
+/// 拒绝的拼写（fail-closed）：
+///   - 备用数据流 `file:stream` / `file::$DATA` 与 `\\.\` 设备路径
+///     （见 [`has_stream_or_device_syntax`]）；
+///   - UNC 路径（`\\server\share\...`、`//server/share/...`、
+///     `\\?\UNC\...`）：调用方拼出的任意 UNC 会触发 SMB 连接与
+///     本机凭据协商（NTLM 中继/凭据泄漏面），且 `\\localhost\c$\...`
+///     这类管理共享绕过了「本地盘路径」的直觉。已索引共享上的文件
+///     仍可经 search/grep（路径来自索引）触达；直接 read_file 请用
+///     映射盘符或本地路径；
+///   - 保留设备名（`CON`/`NUL`/`COM1` 等，含带扩展名拼写）。
+///
+/// 放行长路径前缀 `\\?\C:\...`（超长路径的唯一读法；前缀内的 `?`
+/// 不是通配符）。`\\?\Volume{GUID}\...` 不放行 —— 卷 GUID 路径
+/// 绕开盘符直觉且极少是合法入参。
+///
 /// 不做「必须在索引里」的检查 —— 官方 http_server 发文件前会用
 /// `db_file_exists` 过滤，但那是面向可远程访问的 HTTP 服务的保守策略；
 /// 本服务默认只监听 127.0.0.1（options.rs 的 DEFAULT_BIND），且未索引卷
-/// （网络盘 / 非 NTFS）上的文件也该能读，故不设该限制。
+/// （非 NTFS）上的文件也该能读，故不设该限制。
 pub fn validate_path(path: &str) -> Result<String, String> {
     let p = path.trim();
     if p.is_empty() {
@@ -208,12 +255,74 @@ pub fn validate_path(path: &str) -> Result<String, String> {
     if p.chars().any(|c| c.is_control()) {
         return Err("'path' must not contain control characters".into());
     }
-    if p.contains('*') || p.contains('?') {
+
+    // 长路径前缀单独处理：只认 \\?\X:\ 形态，其余（UNC/卷 GUID）
+    // 一律拒绝。前缀剥掉后剩下的部分再走通配符/流语法检查 ——
+    // 否则前缀里的 '?' 会被误判成通配符。
+    let body = if let Some(rest) = p.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let drive_form = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if !drive_form {
+            return Err(format!(
+                "'path' must be a local drive path like D:\\\\source\\\\repos\\\\myproject\\\\README.md \
+                 (UNC, device and volume-GUID paths are not accepted); received {:?}",
+                p
+            ));
+        }
+        rest
+    } else {
+        // UNC / 设备命名空间：\\、// 与混合拼写 \/、/\ 都算。
+        let unified = p.replace('/', "\\");
+        if unified.starts_with(r"\\") {
+            return Err(format!(
+                "'path' must be a local drive path like D:\\\\source\\\\repos\\\\myproject\\\\README.md \
+                 (UNC and device paths are not accepted — use a mapped drive letter for network shares); \
+                 received {:?}",
+                p
+            ));
+        }
+        p
+    };
+
+    if body.contains('*') || body.contains('?') {
         return Err(format!(
             "'path' must be a single file, not a pattern (received {:?}); \
              use search_in_folder to locate files first",
             p
         ));
+    }
+    if has_stream_or_device_syntax(p) {
+        return Err(format!(
+            "'path' must not contain NTFS alternate-data-stream or device syntax \
+             (':' beyond the drive letter); received {:?}",
+            p
+        ));
+    }
+    // 保留设备名：任意目录下的 CON/NUL/COM1... 打开的都是设备而非
+    // 文件（带扩展名也一样，con.txt 仍是 CON）。长路径前缀下它们
+    // 是普通文件名，不拦。
+    if !p.starts_with(r"\\?\") {
+        let name = body.rsplit(['\\', '/']).next().unwrap_or(body);
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or(name)
+            .trim_end_matches(['.', ' '])
+            .to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit()
+                && stem.as_bytes()[3] != b'0');
+        if reserved {
+            return Err(format!(
+                "'path' names a reserved Windows device, not a file; received {:?}",
+                p
+            ));
+        }
     }
     if !Path::new(p).is_absolute() {
         return Err(format!(
@@ -470,6 +579,11 @@ pub(crate) fn slice_line(line: &str, char_offset: usize) -> (String, bool) {
 pub(crate) fn read_raw(path: &str, budget: &mut ScanBudget) -> Result<Vec<u8>, ReadError> {
     let fail = |code, message| ReadError::at(code, message, path);
     if sensitive::is_sensitive_path(path) {
+        return Err(fail(ERR_PATH_DENIED, sensitive::denied_message(path)));
+    }
+    // grep 候选路径来自索引、不经 validate_path —— 流/设备语法在
+    // 这里再拦一遍，索引里不该出现这种拼写，出现即异常。
+    if has_stream_or_device_syntax(path) {
         return Err(fail(ERR_PATH_DENIED, sensitive::denied_message(path)));
     }
     if !budget.check() {
@@ -906,6 +1020,55 @@ mod tests {
             .unwrap_err()
             .contains("control"));
         assert_eq!(validate_path("  D:\\a\\b.rs  ").unwrap(), "D:\\a\\b.rs");
+    }
+
+    #[test]
+    fn validate_path_rejects_ads_device_and_unc() {
+        // 备用数据流：本体是敏感文件或普通文件都拒绝。
+        for bad in [
+            r"C:\Users\me\.ssh\id_rsa::$DATA",
+            r"D:\proj\.env::$DATA",
+            r"D:\proj\notes.txt:hidden",
+            r"C:\x\file.txt:stream:$DATA",
+        ] {
+            let err = validate_path(bad).unwrap_err();
+            assert!(err.contains("alternate-data-stream"), "{bad}: {err}");
+        }
+        // 设备命名空间。
+        for bad in [r"\\.\pipe\evil", r"\\.\PhysicalDrive0", "//./pipe/evil"] {
+            assert!(validate_path(bad).is_err(), "{bad} 应被拒绝");
+        }
+        // UNC（含正斜杠、混合拼写与长路径 UNC 形态）默认拒绝。
+        for bad in [
+            r"\\server\share\file.txt",
+            "//server/share/file.txt",
+            r"\/server/share/file.txt",
+            r"\\localhost\c$\Users\me\.ssh\id_rsa",
+            r"\\?\UNC\server\share\file.txt",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\file.txt",
+        ] {
+            assert!(validate_path(bad).is_err(), "{bad} 应被拒绝");
+        }
+        // 保留设备名。
+        for bad in [r"C:\x\CON", r"C:\x\nul.txt", r"C:\x\COM1", r"D:\lpt9.log"] {
+            assert!(validate_path(bad).is_err(), "{bad} 应被拒绝");
+        }
+        // 正常路径不误伤：盘符、正斜杠、长路径前缀、名字里带
+        // con/com 字样的普通文件。
+        for ok in [
+            r"C:\Users\me\project\README.md",
+            "C:/Users/me/project/README.md",
+            r"\\?\C:\Users\me\project\README.md",
+            r"C:\x\console.txt",
+            r"C:\x\com10.txt",
+            r"D:\a\b.rs",
+        ] {
+            assert!(
+                validate_path(ok).is_ok(),
+                "{ok} 应可读: {:?}",
+                validate_path(ok)
+            );
+        }
     }
 
     #[test]

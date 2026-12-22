@@ -28,7 +28,12 @@ pub struct PersistedSettings {
     /// 数字时为 None；越界值不在这里管，交给 `GlobalSearchMode::from_int`
     /// 归到默认档。
     pub global_search: Option<i32>,
-    /// 可选的 HTTP Bearer 鉴权令牌（`mcp_auth_token`）。为空或缺失时不启用。
+    /// 可选的 HTTP Bearer 鉴权令牌（`mcp_auth_token`），**哈希存储
+    /// 形式**（`sha256:<hex>`，见 [`super::sha256`]）。为空或缺失时
+    /// 不启用。旧版 INI 里的明文在解析时就地转成哈希形式 —— 本模块
+    /// 只读不写（不与主程序抢 Plugins.ini），迁移落盘靠下一次
+    /// PM_SAVE_SETTINGS 由 options 以哈希形式写回；在此之前明文仍在
+    /// 磁盘上，但内存与校验路径里已无明文。
     pub auth_token: Option<String>,
 }
 
@@ -169,8 +174,10 @@ fn parse_section(content: &str) -> Option<PersistedSettings> {
                 }
             }
             "mcp_global_search" => global_search = value.parse::<i32>().ok(),
-            "mcp_auth_token" if !value.is_empty() => {
-                auth_token = Some(value.to_string());
+            "mcp_auth_token" => {
+                // 明文（旧版）与哈希形式都接受，统一规范化为哈希
+                // 形式；空值 = 未启用。
+                auth_token = super::sha256::normalize_stored(value);
             }
             _ => {}
         }
@@ -253,6 +260,29 @@ mod tests {
     fn section_match_is_case_insensitive_and_trims() {
         let content = "[ Everything_MCP64.DLL ]\nmcp_enabled=1\n";
         assert!(parse_section(content).is_some());
+    }
+
+    #[test]
+    fn auth_token_plaintext_is_migrated_to_hash_form() {
+        // 旧版明文：解析后只剩哈希形式，同一令牌仍可校验。
+        let content = "[everything_mcp64.dll]\nmcp_enabled=1\nmcp_auth_token=secret-token-123\n";
+        let s = parse_section(content).unwrap();
+        let stored = s.auth_token.expect("token present");
+        assert!(stored.starts_with("sha256:"), "{stored}");
+        assert!(!stored.contains("secret"));
+        assert!(super::super::sha256::verify_token(
+            "secret-token-123",
+            &stored
+        ));
+        // 已哈希形式原样保留（幂等迁移）。
+        let content = format!("[everything_mcp64.dll]\nmcp_enabled=1\nmcp_auth_token={stored}\n");
+        assert_eq!(
+            parse_section(&content).unwrap().auth_token.as_deref(),
+            Some(stored.as_str())
+        );
+        // 空值 = 未启用。
+        let content = "[everything_mcp64.dll]\nmcp_enabled=1\nmcp_auth_token=\n";
+        assert_eq!(parse_section(content).unwrap().auth_token, None);
     }
 
     #[test]

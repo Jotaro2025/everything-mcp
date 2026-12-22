@@ -56,6 +56,18 @@ pub fn schedule(enabled: bool, options_window: isize) -> Result<(), String> {
     Ok(())
 }
 
+/// 停掉 worker 并 join。调用方在 Everything 主线程上（PM_STOP/PM_KILL），
+/// join 不能省：DLL 可能在返回后被 FreeLibrary，worker 还在跑就是
+/// 跳进已卸载的代码。互等风险靠 worker 各阶段对 stop 标志的响应化解：
+///   - 等 HOST_LOCK / 等选项窗口 / 睡眠：20–50 ms 内察觉；
+///   - marshal 到主线程的 release_query：invoke_until_cancellable 在
+///     任务还排队时可被 stop 取回（主线程正卡在 join 里不泵消息，
+///     不取回就只能等 deadline）；任务已被主线程取走执行时主线程
+///     不可能同时在 stop 里，不存在互等；
+///   - forwarder 子进程：stop 时 kill 并回收；
+///   - readback 等待：50 ms 内察觉。
+///
+/// 因此 stop 的阻塞上界是几十毫秒量级，而不是各阶段 deadline 之和。
 pub fn stop() {
     let worker = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,6 +124,10 @@ unsafe extern "system" fn release_query(_: *mut core::ffi::c_void) {
 }
 
 fn apply(enabled: bool, stop: &AtomicBool) -> Result<(), String> {
+    // 共用一个总 deadline：等锁 + 主线程 release + forwarder 三段
+    // 一起封顶 20 s（旧实现每段各给 15 s，串起来最长 33 s 以上）。
+    // readback 是 forwarder 成功后的验证，单独给 3 s（见下）。
+    let overall_deadline = Instant::now() + Duration::from_secs(20);
     let deadline = Instant::now() + Duration::from_secs(15);
     let _guard = loop {
         if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
@@ -127,7 +143,15 @@ fn apply(enabled: bool, stop: &AtomicBool) -> Result<(), String> {
     };
     // A core-index change may rebuild the DB. Drop the idle query/ref first,
     // while keeping subsequent search submissions serialized behind this apply.
-    crate::plugin::main_thread::invoke_until(release_query, core::ptr::null_mut(), deadline)?;
+    // 可取消 invoke：stop() 在主线程 join 本 worker，主线程不会泵消息
+    // 执行排队任务 —— 必须让 stop 标志能把排队任务取回，否则互等到
+    // deadline（15 s）才解开。
+    crate::plugin::main_thread::invoke_until_cancellable(
+        release_query,
+        core::ptr::null_mut(),
+        deadline,
+        Some(stop),
+    )?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let file = std::env::temp_dir().join(format!(
         "everything_mcp_content_indexing_{}.ini",
@@ -137,8 +161,15 @@ fn apply(enabled: bool, stop: &AtomicBool) -> Result<(), String> {
         "[Everything]\r\ncontent_indexing_enabled={}\r\n",
         enabled as i32
     );
-    run_forwarder(&exe, file, body.as_bytes(), stop)?;
-    wait_for_readback(enabled, stop, crate::options::content_indexing_enabled)
+    run_forwarder(&exe, file, body.as_bytes(), stop, overall_deadline)?;
+    // readback 单独 3 s：forwarder 已成功时验证值得等满稳定期；
+    // 它对 stop 标志 50 ms 内响应，不会拖住 stop()。
+    wait_for_readback(
+        enabled,
+        stop,
+        crate::options::content_indexing_enabled,
+        Instant::now() + Duration::from_secs(3),
+    )
 }
 
 fn run_forwarder(
@@ -146,6 +177,7 @@ fn run_forwarder(
     file: PathBuf,
     body: &[u8],
     stop: &AtomicBool,
+    deadline: Instant,
 ) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let mut command = Command::new(exe);
@@ -154,7 +186,9 @@ fn run_forwarder(
         .arg("-add-config")
         .arg(&file)
         .creation_flags(0x0800_0000);
-    run_with_input(command, file, body, stop, Duration::from_secs(15))
+    // 与 apply 的其它阶段共用总 deadline，只用剩余时间。
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    run_with_input(command, file, body, stop, remaining)
 }
 
 fn run_with_input(
@@ -202,8 +236,8 @@ fn wait_for_readback(
     enabled: bool,
     stop: &AtomicBool,
     mut read: impl FnMut() -> Option<bool>,
+    deadline: Instant,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(3);
     let mut stable = None;
     loop {
         if stop.load(Ordering::Acquire) {
@@ -234,10 +268,15 @@ mod tests {
     #[test]
     fn readback_rejects_a_transient_match() {
         let mut calls = 0;
-        let result = wait_for_readback(false, &AtomicBool::new(false), || {
-            calls += 1;
-            Some(calls > 2)
-        });
+        let result = wait_for_readback(
+            false,
+            &AtomicBool::new(false),
+            || {
+                calls += 1;
+                Some(calls > 2)
+            },
+            Instant::now() + Duration::from_secs(3),
+        );
         assert!(result.is_err());
     }
 

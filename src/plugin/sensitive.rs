@@ -6,9 +6,12 @@
 //! 的机制，因此**不提供开关**。名单形状参考了主流 agent 客户端（如
 //! PI-Desktop）的同类黑名单：私钥、`.env`、凭据文件三类，外加 git 对象库。
 //!
-//! 划线原则是「文件本身的存在目的就是放密钥」，而不是「可能含 token 的配置
-//! 文件」—— 后者没有边界（`.npmrc`、`.pypirc`、`~/.aws/credentials`、
-//! `.docker/config.json` 都是），收进来只会误伤正常读取。
+//! 划线原则是「文件本身的存在目的就是放密钥/凭据」，包括包管理器与
+//! 云工具的凭据配置（`.npmrc` 的 `_authToken`、`.pypirc` 的密码、
+//! `.docker/config.json` 的 registry 认证、`.kube/config` 的集群
+//! 凭据、MCP 客户端配置里的 env 密钥）—— 这些文件的正文价值几乎
+//! 全部来自里面存的凭据，误伤成本远低于泄漏成本。反之，普通项目
+//! 配置（`package.json`、`.git/HEAD`、`.docker/daemon.json`）不收。
 //!
 //! 只作用于**读正文**（`read_file` 与 `grep`，经 `read::read_text_budgeted`）：
 //! 搜索结果不隐藏这些文件 —— 文件名不是秘密，正文才是；把索引结果悄悄过滤掉
@@ -19,12 +22,31 @@ const DENIED_FILE_NAMES: &[&str] = &[
     // 凭据文件
     ".env",
     ".netrc",
+    // Windows 上 netrc 的常见拼写（curl for Windows 读 _netrc）。
+    "_netrc",
     ".git-credentials",
     "credentials",
     "credentials.json",
     "service-account.json",
     "service_account.json",
     "client_secret.json",
+    // 包管理器 / 环境工具的凭据配置：.npmrc 存 _authToken，
+    // .pypirc 存 PyPI 密码，.envrc 常 export 一排 API key。
+    ".npmrc",
+    ".pypirc",
+    ".envrc",
+    // Firefox 保存的登录凭据（与 key4.db 配对解密）。
+    "logins.json",
+    // MCP 客户端配置：env 块里常直接写 API key / Bearer token。
+    // Claude Desktop 的固定文件名、Claude Code 项目级 .mcp.json；
+    // .cursor\mcp.json / .vscode\mcp.json / .codeium 下的
+    // mcp_config.json 靠路径段规则拦（见 DENIED_PATH_PAIRS）。
+    "claude_desktop_config.json",
+    ".mcp.json",
+    // Everything 的 Plugins.ini：本插件的令牌（现为哈希）与其它
+    // 插件（如 http_server 的密码）都在里面。实例变体
+    // Plugins-<实例>.ini 由 is_sensitive_file_name 的前缀规则拦。
+    "plugins.ini",
     // SSH 私钥（对应的 .pub 是公钥，不在名单里）
     "id_rsa",
     "id_dsa",
@@ -54,6 +76,32 @@ const DENIED_SUFFIXES: &[&str] = &[
     ".keychain",
     ".p8",
     ".pkcs12",
+    // Terraform state：明文存全部资源属性，含生成的密码/密钥。
+    // .tfstate.backup 是 apply 时自动留的上一份，同等敏感。
+    ".tfstate",
+    ".tfstate.backup",
+    // OpenVPN 配置：常内嵌私钥与 tls-auth 密钥。
+    ".ovpn",
+    // ASCII 装甲的 PGP 私钥导出（公钥导出同后缀，宁误伤不泄密）。
+    ".asc",
+];
+
+/// 路径段对黑名单：父目录名 + 文件名（均小写比对）。
+///
+/// 这些文件名本身太普通（`config`、`config.json`、`mcp.json`），
+/// 只能靠父目录限定：`.docker\config.json` 是 registry 凭据，
+/// `.kube\config` 是集群凭据，`.git\config` 的 remote URL 常内嵌
+/// `https://user:token@host`，`.cursor\mcp.json` / `.vscode\mcp.json`
+/// 是 MCP 客户端配置（env 里写密钥），`.claude\settings*.json`
+/// 的 env 块同样常放 API key。
+const DENIED_PATH_PAIRS: &[(&str, &str)] = &[
+    (".docker", "config.json"),
+    (".kube", "config"),
+    (".git", "config"),
+    (".cursor", "mcp.json"),
+    (".vscode", "mcp.json"),
+    (".claude", "settings.json"),
+    (".claude", "settings.local.json"),
 ];
 
 /// `.env.*` 里属于「说明配置而非保存配置」的变体，放行。
@@ -96,7 +144,21 @@ pub fn normalize_win32_path(path: &str) -> String {
 ///   - 黑名单条目加 `.bak/.old/~` 后缀的副本（`id_rsa.bak`、
 ///     `credentials.json.bak`）。
 pub fn is_sensitive_file_name(name: &str) -> bool {
+    // NTFS 备用数据流：`id_rsa::$DATA` / `.env:hidden` 打开的仍是
+    // 本体文件（默认流）或其附属流 —— 按冒号前的本体名判定。
+    // validate_path 会直接拒绝带流语法的入参，这里是纵深防御：
+    // grep 候选、句柄最终路径等不经 validate_path 的入口也要拦住。
+    let name = name.split(':').next().unwrap_or(name);
     let lower = name.to_ascii_lowercase();
+    // Everything 实例变体 Plugins-<实例>.ini（与 plugins.ini 同理，
+    // .bak/.old 副本一并算）。
+    let core = lower
+        .strip_suffix(".bak")
+        .or_else(|| lower.strip_suffix(".old"))
+        .unwrap_or(lower.as_str());
+    if core.starts_with("plugins-") && core.ends_with(".ini") {
+        return true;
+    }
     if lower.starts_with(".env.") {
         // `.env.local` 拒绝，`.env.example` 放行 —— 拿完整文件名比后缀。
         return !ENV_TEMPLATE_SUFFIXES
@@ -171,19 +233,45 @@ pub fn is_sensitive_path(path: &str) -> bool {
     // `.git` 的 8.3 短名（`GIT~1` / `.GIT~1`）也一并识别 —— 短名解析回的就是
     // 同一个目录。
     let parts: Vec<&str> = normalized.split('\\').collect();
-    parts.windows(2).any(|w| {
+    if parts.windows(2).any(|w| {
         let git = w[0].eq_ignore_ascii_case(".git")
             || w[0].eq_ignore_ascii_case("git~1")
             || w[0].eq_ignore_ascii_case(".git~1");
         git && w[1].eq_ignore_ascii_case("objects")
-    })
+    }) {
+        return true;
+    }
+    // 路径段对：父目录 + 文件名（文件名先剥 ADS 流与 .bak/.old 副本
+    // 后缀，与文件名黑名单的口径一致）。
+    let file = name.split(':').next().unwrap_or(name).to_ascii_lowercase();
+    let file_core = file
+        .strip_suffix(".bak")
+        .or_else(|| file.strip_suffix(".old"))
+        .unwrap_or(file.as_str());
+    if parts.len() >= 2 {
+        let parent = parts[parts.len() - 2].to_ascii_lowercase();
+        if DENIED_PATH_PAIRS
+            .iter()
+            .any(|(dir, f)| *dir == parent && *f == file_core)
+        {
+            return true;
+        }
+    }
+    // Codeium / Windsurf 的 MCP 配置不在固定深度
+    // （~\.codeium\windsurf\mcp_config.json），按「祖先段含 .codeium
+    // 且文件名为 mcp_config.json」拦。
+    file_core == "mcp_config.json"
+        && parts[..parts.len().saturating_sub(1)]
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(".codeium"))
 }
 
 /// 命中黑名单时的统一错误文案。
 pub fn denied_message(path: &str) -> String {
     format!(
-        "{:?} is blocked by the sensitive-path denylist: private keys, .env files and \
-         credential bundles are never returned by this tool (the list is not configurable)",
+        "{:?} is blocked by the sensitive-path denylist: private keys, .env files, \
+         credential bundles and credential-bearing tool configs (npm/docker/kube/MCP \
+         client configs) are never returned by this tool (the list is not configurable)",
         path
     )
 }
@@ -348,6 +436,75 @@ mod tests {
             r"\\server\share\proj"
         );
         assert_eq!(normalize_win32_path(r"D:\\a\\\b"), r"D:\a\b");
+    }
+
+    #[test]
+    fn denies_credential_tool_configs() {
+        for name in [
+            "_netrc",
+            "_NETRC",
+            ".npmrc",
+            ".pypirc",
+            ".envrc",
+            "logins.json",
+            "claude_desktop_config.json",
+            ".mcp.json",
+            "Plugins.ini",
+            "Plugins-work.ini",
+            "Plugins-work.ini.bak",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            "client.ovpn",
+            "private.asc",
+            ".npmrc.bak",
+        ] {
+            assert!(is_sensitive_file_name(name), "{name} 应被拒绝");
+        }
+        for path in [
+            r"C:\Users\me\.docker\config.json",
+            r"C:\Users\me\.kube\config",
+            r"D:\repo\.git\config",
+            r"D:\repo\.git\config.bak",
+            r"C:\Users\me\.cursor\mcp.json",
+            r"D:\proj\.vscode\mcp.json",
+            r"C:\Users\me\.codeium\windsurf\mcp_config.json",
+            r"C:\Users\me\.claude\settings.json",
+            r"D:\proj\.claude\settings.local.json",
+            r"C:\Users\me\AppData\Roaming\Everything\Plugins.ini",
+        ] {
+            assert!(is_sensitive_path(path), "{path} 应被拒绝");
+        }
+        // 同名普通文件不误伤：config / mcp.json / settings.json
+        // 只有在特定父目录下才是凭据文件。
+        for path in [
+            r"D:\proj\config",
+            r"D:\proj\config.json",
+            r"D:\proj\mcp.json",
+            r"D:\proj\settings.json",
+            r"C:\Users\me\.docker\daemon.json",
+            r"D:\repo\.git\HEAD",
+            r"D:\proj\src\plugins.rs",
+            r"D:\proj\notes.asc.txt",
+        ] {
+            assert!(!is_sensitive_path(path), "{path} 应可读");
+        }
+    }
+
+    #[test]
+    fn denies_ads_stream_spellings_of_denied_names() {
+        // 备用数据流拼写打开的仍是本体（默认流）—— 按本体名判定。
+        for name in [
+            "id_rsa::$DATA",
+            ".env::$DATA",
+            "id_ed25519:hidden",
+            ".npmrc:x",
+        ] {
+            assert!(is_sensitive_file_name(name), "{name} 应被拒绝");
+        }
+        assert!(is_sensitive_path(r"C:\Users\me\.ssh\id_rsa::$DATA"));
+        assert!(is_sensitive_path(r"D:\repo\.git\config::$DATA"));
+        // 普通文件的流名本身不敏感（validate_path 另行拒绝流语法）。
+        assert!(!is_sensitive_file_name("notes.txt:hidden"));
     }
 
     #[test]

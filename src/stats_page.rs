@@ -154,7 +154,9 @@ fn stats_column_rects(x: i32, content_wide: i32) -> [(i32, i32); STATS_COLS] {
 pub(crate) fn load_stats_page(page: &LoadOptionsPage) -> *mut c_void {
     // 重进页面 = 新按钮新文案，确认状态从「未武装」开始。
     STATS_CLEAR_ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return core::ptr::null_mut();
+    };
     let create_static = match host.os_create_static {
         Some(f) => f,
         None => return core::ptr::null_mut(),
@@ -342,7 +344,7 @@ pub(crate) fn stats_page_proc(p: &OptionsPageProc) -> *mut c_void {
         let armed = STATS_CLEAR_ARMED.load(std::sync::atomic::Ordering::Relaxed);
         if !armed {
             STATS_CLEAR_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Some(f) = Host::get().os_set_dlg_text {
+            if let Some(f) = Host::get().and_then(|h| h.os_set_dlg_text) {
                 // 确认提示必须走 Labels —— Everything 界面语言可选，不能硬编码。
                 let t = cstr_bytes(labels().stats_clear_confirm);
                 unsafe { f(p.page_hwnd, ID_STATS_CLEAR, t.as_ptr()) };
@@ -363,7 +365,9 @@ pub(crate) fn stats_page_proc(p: &OptionsPageProc) -> *mut c_void {
 /// LAST_STATS_RENDER），没变的行连格式化都跳过 —— 典型一次工具调用只
 /// 动一行计数 + 汇总行，其余 40+ 格保持沉默。
 fn refresh_stats_page_text(page_hwnd: HWND, restore_button: bool) {
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return;
+    };
     let set_text = match host.os_set_dlg_text {
         Some(f) => f,
         None => return,

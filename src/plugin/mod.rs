@@ -17,6 +17,7 @@ pub mod main_thread;
 pub mod read;
 pub mod search;
 pub mod sensitive;
+pub mod sha256;
 pub mod state;
 pub mod stats;
 pub mod timefmt;

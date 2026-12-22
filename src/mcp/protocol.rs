@@ -421,10 +421,10 @@ fn search_everywhere_entry(mode: GlobalSearchMode) -> Value {
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "description": "Maximum time in milliseconds to wait for results (1..300000, default 10000).",
+                    "description": "Maximum time in milliseconds to wait for results (1..60000, default 10000).",
                     "default": 10000,
                     "minimum": 1,
-                    "maximum": 300000u64
+                    "maximum": 60000u64
                 }
             },
             "required": ["pattern"]
@@ -527,10 +527,10 @@ fn build_tools_list(mode: GlobalSearchMode) -> Value {
                         },
                         "timeout_ms": {
                             "type": "integer",
-                            "description": "Maximum time in milliseconds to wait for results (1..300000, default 10000).",
+                            "description": "Maximum time in milliseconds to wait for results (1..60000, default 10000).",
                             "default": 10000,
                             "minimum": 1,
-                            "maximum": 300000u64
+                            "maximum": 60000u64
                         }
                     },
                     "required": ["folder", "pattern"]
@@ -562,10 +562,10 @@ fn build_tools_list(mode: GlobalSearchMode) -> Value {
                         },
                         "timeout_ms": {
                             "type": "integer",
-                            "description": "Maximum time in milliseconds to wait for results (1..300000, default 10000). Raise it for a folder on a slow or offline network share.",
+                            "description": "Maximum time in milliseconds to wait for results (1..60000, default 10000). Raise it for a folder on a slow or offline network share.",
                             "default": 10000,
                             "minimum": 1,
-                            "maximum": 300000u64
+                            "maximum": 60000u64
                         }
                     },
                     "required": ["folder"]
@@ -722,10 +722,10 @@ fn build_tools_list(mode: GlobalSearchMode) -> Value {
                         },
                         "timeout_ms": {
                             "type": "integer",
-                            "description": "Cooperative timeout for the candidate query and content scan together (1..300000 ms, default 10000). Checks run between I/O operations; an executing Windows/SMB call must return safely.",
+                            "description": "Cooperative timeout for the candidate query and content scan together (1..60000 ms, default 10000). Checks run between I/O operations; an executing Windows/SMB call must return safely.",
                             "default": 10000,
                             "minimum": 1,
-                            "maximum": 300000u64
+                            "maximum": 60000u64
                         }
                     },
                     "required": ["pattern", "folder"]
@@ -773,10 +773,10 @@ fn folder_summary_entry() -> Value {
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "description": "Timeout ms (1..300000).",
+                    "description": "Timeout ms (1..60000).",
                     "default": 10000,
                     "minimum": 1,
-                    "maximum": 300000u64
+                    "maximum": 60000u64
                 }
             },
             "required": ["folder"]

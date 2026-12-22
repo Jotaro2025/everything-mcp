@@ -89,13 +89,41 @@ pub unsafe extern "system" fn everything_plugin_proc(msg: u32, data: *mut c_void
     // 调用（包括设置页每个按键）都会走到，默认丢弃，设环境变量
     // EVERYTHING_MCP_DIAG=1 可恢复全量落盘。注意：这是 PM_INIT 之前的
     // 调用，Host 表还没填充，不能用 Host::debug。
-    plugin::diag::verbose(&format!("--> proc(msg={}, data={:p})", msg, data));
+    if plugin::diag::verbose_enabled() {
+        plugin::diag::verbose(&format!("--> proc(msg={}, data={:p})", msg, data));
+    }
     let result = everything_plugin_proc_impl(msg, data);
-    plugin::diag::verbose(&format!("<-- proc(msg={}) => {:p}", msg, result));
+    if plugin::diag::verbose_enabled() {
+        plugin::diag::verbose(&format!("<-- proc(msg={}) => {:p}", msg, result));
+    }
     result
 }
 
+/// 该消息是否需要 host 函数表已就绪（PM_INIT 已成功）。
+///
+/// PM_INIT 本身是填充 host 表的入口；PM_GET_* 只返回静态字符串，
+/// 主程序可能在 PM_INIT 之前就查插件名/版本。这两类不要求就绪，
+/// 其余消息（生命周期、选项页、保存设置、未知消息）一律要求 ——
+/// 未就绪时直接返回 NULL，绝不往下走：下游到处要调 host 函数，
+/// 而 release 是 panic=abort，任何 panic 都带走宿主进程。
+fn msg_requires_host(msg: u32) -> bool {
+    !matches!(
+        msg,
+        plugin::PM_INIT
+            | plugin::PM_GET_PLUGIN_VERSION
+            | plugin::PM_GET_NAME
+            | plugin::PM_GET_DESCRIPTION
+            | plugin::PM_GET_AUTHOR
+            | plugin::PM_GET_VERSION
+            | plugin::PM_GET_LINK
+    )
+}
+
 unsafe fn everything_plugin_proc_impl(msg: u32, data: *mut c_void) -> *mut c_void {
+    if msg_requires_host(msg) && Host::get().is_none() {
+        plugin::diag::write(&format!("proc(msg={msg}) before PM_INIT — returning NULL"));
+        return core::ptr::null_mut();
+    }
     match msg {
         // ============================================================
         // PM_INIT：主程序传入 get_proc_address 回调，插件索取 host 函数。
@@ -296,7 +324,9 @@ unsafe fn everything_plugin_proc_impl(msg: u32, data: *mut c_void) -> *mut c_voi
 /// # Safety
 /// `data` 必须是 PM_START 时主程序传入的「设置上下文」指针。
 unsafe fn read_setting_int(data: *mut c_void, name: &'static str, default: i32) -> i32 {
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return default;
+    };
     match host.get_setting_int {
         Some(f) => unsafe { f(data, name.as_ptr(), default) },
         None => default,
@@ -315,7 +345,9 @@ unsafe fn read_setting_string(
     name: &'static str,
     default: &'static str,
 ) -> String {
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return default.trim_end_matches('\0').to_string();
+    };
     match host.get_setting_string {
         Some(f) => {
             // 主程序签名：返回 char*，所有权转移给插件，用完必须 mem_free
@@ -344,4 +376,64 @@ unsafe fn read_setting_string(
 /// 把字面量字节串构造成 CStr。`b` 必须以 `\0` 结尾且内部不含 nul。
 fn static_cstr_bytes(b: &'static [u8]) -> &'static CStr {
     unsafe { CStr::from_bytes_with_nul_unchecked(b) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_requirement_table() {
+        // PM_INIT 与元信息查询不要求 host 表就绪。
+        for msg in [
+            plugin::PM_INIT,
+            plugin::PM_GET_PLUGIN_VERSION,
+            plugin::PM_GET_NAME,
+            plugin::PM_GET_DESCRIPTION,
+            plugin::PM_GET_AUTHOR,
+            plugin::PM_GET_VERSION,
+            plugin::PM_GET_LINK,
+        ] {
+            assert!(!msg_requires_host(msg), "msg={msg}");
+        }
+        // 生命周期 / 选项页 / 保存设置 / 未知消息都要求就绪。
+        for msg in [
+            plugin::PM_START,
+            plugin::PM_STOP,
+            plugin::PM_KILL,
+            plugin::PM_ADD_OPTIONS_PAGES,
+            plugin::PM_LOAD_OPTIONS_PAGE,
+            plugin::PM_SAVE_OPTIONS_PAGE,
+            plugin::PM_GET_OPTIONS_PAGE_MINMAX,
+            plugin::PM_SIZE_OPTIONS_PAGE,
+            plugin::PM_OPTIONS_PAGE_PROC,
+            plugin::PM_KILL_OPTIONS_PAGE,
+            plugin::PM_SAVE_SETTINGS,
+            9999,
+        ] {
+            assert!(msg_requires_host(msg), "msg={msg}");
+        }
+    }
+
+    #[test]
+    fn metadata_messages_work_without_host() {
+        // 元信息是静态字符串，PM_INIT 之前也必须能答。
+        let name =
+            unsafe { everything_plugin_proc_impl(plugin::PM_GET_NAME, core::ptr::null_mut()) };
+        assert!(!name.is_null());
+        let name = unsafe { CStr::from_ptr(name as *const core::ffi::c_char) };
+        assert_eq!(name.to_str().unwrap(), "Everything MCP");
+        let version =
+            unsafe { everything_plugin_proc_impl(plugin::PM_GET_VERSION, core::ptr::null_mut()) };
+        assert!(!version.is_null());
+    }
+
+    #[test]
+    fn unknown_message_returns_null() {
+        // 未知消息统一 NULL（host 是否就绪都一样：未就绪被守卫拦下，
+        // 已就绪走 UNHANDLED 分支）。不测 PM_START 等生命周期消息的
+        // 实际分发 —— 那需要真宿主环境，且会写进程级全局状态。
+        let r = unsafe { everything_plugin_proc_impl(9999, core::ptr::null_mut()) };
+        assert!(r.is_null());
+    }
 }

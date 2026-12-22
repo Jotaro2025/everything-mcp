@@ -7,6 +7,13 @@
 An in-process plugin for Everything 1.5 that exposes Everything's file search as
 an **MCP (Model Context Protocol)** server for LLMs (Claude Desktop, Cursor, …).
 
+**Current version 1.6.0** — download the installers from
+[GitHub Releases](https://github.com/Jotaro2025/everything-mcp/releases)
+(x64 / x86 `setup.exe`; see "Deploying via the installer"). Requires
+Everything 1.5 (plugin API); no finer minimum build is declared — development
+and testing were done against 1.5.0.1422b, and compatibility with older
+builds is unverified.
+
 ### Features
 
 - **In-process plugin** — builds to a single `everything_mcp.dll` that
@@ -87,26 +94,35 @@ everything-mcp/
 ├── .cargo/config.toml          target-feature=+crt-static (key to zero third-party DLLs)
 ├── src/
 │   ├── lib.rs                   Plugin entry everything_plugin_proc + PM_* dispatch
+│   ├── content_indexing.rs      Applies Everything core settings (content-indexing
+│   │                            toggle) after the options dialog closes
+│   ├── host_context.rs          Preserves explicit host targeting for core settings
 │   ├── options.rs              Settings page in Everything's options dialog
 │   │                            (enable/bind/port/global-search mode/restore defaults) + settings state
+│   ├── stats_page.rs            Read-only Statistics page in the options dialog
 │   ├── plugin/
 │   │   ├── mod.rs               Submodule summary + PM_* constants
+│   │   ├── budget.rs            Cooperative request budgets (read bytes / deadlines)
 │   │   ├── diag.rs              Disk diagnostic log (%LOCALAPPDATA%\everything-mcp\plugin.log)
 │   │   ├── ffi_types.rs         #[repr(C)] types (Utf8Buf/DbHandle/FileInfoFd...)
 │   │   ├── grep.rs              grep: Everything picks candidates, regex matches lines
 │   │   ├── host.rs              Host function pointer table + HOST/HOST_LOCK
+│   │   ├── ini_settings.rs      Plugins.ini fallback settings read (at PM_START)
 │   │   ├── journal.rs           Index journal (index-journal-*.txt) parsing & querying
 │   │   ├── read.rs              read_file: single-file content read (line window, size cap)
 │   │   ├── search.rs            Async search → sync wait wrapper (main-thread marshaling)
 │   │   ├── sensitive.rs         Sensitive-path denylist (keys, .env, credentials, .git/objects)
+│   │   ├── sha256.rs            Hand-written SHA-256 (auth-token hash comparison)
 │   │   ├── main_thread.rs       Main-thread window + PostMessage task dispatch
-│   │   └── state.rs             Runtime state (lazily created db/query, shutdown flag)
+│   │   ├── state.rs             Runtime state (lazily created db/query, shutdown flag)
+│   │   ├── stats.rs             Per-tool call statistics (atomic counters + JSONL flush)
+│   │   └── timefmt.rs           FILETIME → ISO 8601 UTC timestamp formatting
 │   └── mcp/
 │       ├── mod.rs
 │       ├── protocol.rs          JSON-RPC 2.0 + dual-era MCP types (2024-11-05 / 2026-07-28)
 │       ├── server.rs            HTTP server on std::net; per-request version
 │       │                         negotiation and Origin validation
-│       ├── tools.rs             Tool implementations (search_in_folder / list_folder / count / index_changes / read_file / grep / search_everywhere / server_diagnostics)
+│       ├── tools.rs             Tool implementations (search_in_folder / list_folder / count / index_changes / read_file / grep / search_everywhere / server_diagnostics / folder_summary)
 │       └── validate.rs          Argument validation & path normalization
 ├── installer/
 │   ├── build-installers.ps1     One-command packaging script (x64 + x86 installers)
@@ -117,9 +133,17 @@ everything-mcp/
 │   │   └── version.h            Version numbers (generated from Cargo.toml at build time)
 │   └── client-config-example.json  MCP client configuration example
 ├── tests/
-│   └── mcp.rs                  MCP protocol integration tests (cargo test)
+│   ├── mcp.rs                  MCP protocol integration tests (cargo test)
+│   └── live_host.py            Live-host acceptance script (docs/LIVE_HOST_TESTING.md)
 ├── docs/
-│   └── PLUGIN_SDK_API_CN.md     Chinese plugin SDK API reference (with field notes)
+│   ├── PLUGIN_SDK_API_CN.md     Chinese plugin SDK API reference (with field notes)
+│   ├── LIVE_HOST_TESTING.md     Live-host acceptance notes
+│   └── images/                  README screenshots
+├── .github/
+│   ├── workflows/               CI (ci.yml) and release (release.yml)
+│   └── dependabot.yml           cargo / github-actions dependency updates
+├── README.md / README.en.md     Chinese / English docs
+├── RELEASE_NOTES.md             Release notes (used as the GitHub Release body)
 ├── reference/                  Third-party reference material (official voidtools C
 │                               plugins; not compiled into this crate — see
 │                               reference/README.md)
@@ -241,6 +265,7 @@ when absent):
 | `mcp_port`     | int    | `8285`        | HTTP listen port               |
 | `mcp_bind`     | string | `127.0.0.1`   | Bind address (localhost only)  |
 | `mcp_global_search` | int | `0`     | Global-search mode: `0` deny (default — `search_everywhere` calls return `GLOBAL_SEARCH_DISABLED`) / `1` review (usable, but the tool is annotated as needing user confirmation, so the client prompts first) / `2` allow (served directly, no prompt) |
+| `mcp_auth_token` | string | (empty)  | Optional Bearer auth token, **off by default**: empty means authentication is disabled; when set, clients must send `Authorization: Bearer <token>` or get `401` + `WWW-Authenticate: Bearer`. Set on the settings page or in `Plugins.ini`; only a SHA-256 hash (`sha256:<hex>`) is stored on disk, legacy plaintext is migrated automatically; `server_diagnostics.auth_enabled` reflects it |
 
 The options page also exposes an "Enable content indexing" checkbox for
 Everything's core setting `content_indexing_enabled` (newer Everything builds
@@ -282,7 +307,7 @@ plugin is enabled (the Plugins → MCP page in Everything's options dialog, or
 `mcp_enabled=1` under `[everything_mcp64.dll]` in
 `%APPDATA%\Everything\Plugins.ini`).
 
-Once connected, the LLM discovers **eight** tools automatically:
+Once connected, the LLM discovers **nine** tools automatically:
 
 #### High-frequency search-syntax cheat sheet
 
@@ -442,8 +467,8 @@ an order of magnitude slower than `grep` (18.7 s vs 0.30 s over 15,567
 candidates in one measurement), so prefer grep when you can.
 
 **3. Raise `timeout_ms`.** If it still times out after narrowing, increase it
-(default 10000; it must be an integer in 1..300000 — 0 and out-of-range
-values are rejected rather than silently mangled, and the 300000 cap keeps
+(default 10000; it must be an integer in 1..60000 — 0 and out-of-range
+values are rejected rather than silently mangled, and the 60000 cap keeps
 one search from holding the shared query lock indefinitely).
 
 **4. Turn on content indexing (only affects `content:`).** In Everything, go
@@ -597,7 +622,17 @@ one — a search itself returns only paths and metadata, never content.
 - **Overlong lines are cut**: a line longer than 16384 characters is
   truncated, and `clipped_lines` reports how many were (so a minified
   single-line file cannot swallow the window). A clipped line still counts
-  as one line in `lines_returned`.
+  as one line in `lines_returned`. Use `char_offset` to read the rest.
+- **`tail_lines` reads the end**: `tail_lines` (`1..=4000`, bounded by the
+  128 KiB budget) returns the last N lines directly, no need to probe the
+  total first. It is **mutually exclusive** with `start_line`; passing both
+  returns `-32602 INVALID_PARAMS`.
+- **`char_offset` pages overlong lines**: `char_offset` (default `0`, a
+  0-based character offset) starts each returned line at that character, so
+  a line longer than 16384 characters (e.g. minified single-line JSON) can
+  be read in segments alongside `clipped_lines`. It is **mutually
+  exclusive** with `tail_lines` (`char_offset > 0` plus `tail_lines`
+  returns `-32602 INVALID_PARAMS`).
 - **Paging**: `start_line` is the 1-based first line to return (default 1)
   and `max_lines` the number of lines (default **2000**, max **4000**). The
   line count is the coarse filter — **the 128 KiB budget is the real
@@ -759,7 +794,7 @@ ask the user to open the options page:
 
 - `server`: plugin version (same source as serverInfo), supported protocol
   versions, whether the HTTP server is **actually listening**
-  (`listening` / `bound_port`) plus the configured values (`enabled` / `bind` /
+  (`listening` / `bound_port`) plus the configured values (`enabled` / `bind_scope` /
   `configured_port`) — `listening: false` means the server was never enabled or
   Apply failed (e.g. a busy port).
 - `global_search`: the current mode for `search_everywhere` with a one-line
@@ -772,6 +807,32 @@ ask the user to open the options page:
 - `stats`: lifetime counters — total calls, requests, connections, plus
   `calls` / `ok` / `err` / `avg_ms` per tool. A tool that keeps erring is a
   strong hint.
+
+#### 9. `folder_summary`
+
+A directory overview: size up a folder (how big, how many files, what kinds,
+what changed lately) without pulling back thousands of search results, then
+decide where to dig in.
+
+```json
+{ "folder": "D:\\source\\repos\\my-project", "top_extensions": 15 }
+```
+
+- `folder` (required, absolute path) is summarized recursively over the
+  index; `exclude` takes exclusion terms as with the other tools.
+  `top_extensions` (default `15`, range `1..=50`) caps the extension
+  leaderboard; `timeout_ms` (default `10000`, range `1..=60000`) bounds
+  the query.
+- Returns `total_items` (all indexed matches), `sampled_items` (items
+  actually aggregated, capped at 10000), `truncated` (`true` when the total
+  exceeds the sample cap — counts and byte totals then cover the sample
+  only), `files_count` / `folders_count`, `total_file_bytes`,
+  `newest_modified` (newest modification time in the sample, ISO 8601 UTC),
+  and `top_extensions`: `{extension, count, total_bytes}` entries sorted by
+  file count descending (ties: bytes descending, then extension ascending);
+  files without an extension count as `(no ext)`.
+- An empty result carries `folder_warning`, distinguishing "genuinely
+  empty" from "wrong path / not indexed" (see the empty-results note below).
 
 Argument rules shared by tools that take `folder`: `folder` must be an absolute path
 (`C:\…` or `\\server\share\…`) — UNC network shares are on equal footing with
@@ -883,10 +944,16 @@ reaches the Everything host, so a malformed argument never becomes a real
 search.
 
 **Bind address and credential boundaries (evaluate honestly):** the settings
-page lets you set `mcp_bind` to `0.0.0.0` (all interfaces), but there is
-**no authentication** today (no token / password) — only the browser `Origin`
-check blocks DNS rebinding; any LAN HTTP client can still call the tools.
-Keep `127.0.0.1` unless you know what you are doing. The sensitive-path
+page lets you set `mcp_bind` to `0.0.0.0` (all interfaces). Authentication is
+**optional and off by default**: with `mcp_auth_token` empty (the default)
+requests are unauthenticated — only the browser `Origin` check blocks DNS
+rebinding, and any LAN HTTP client can call the tools. Set a non-empty
+`mcp_auth_token` in `Plugins.ini` and clients must send
+`Authorization: Bearer <token>`; a missing or wrong token gets
+`401 Unauthorized` + `WWW-Authenticate: Bearer` (check
+`server_diagnostics.auth_enabled`). Even with auth on, keep `127.0.0.1`
+unless you know what you are doing, and never expose the endpoint to the
+public internet. The sensitive-path
 denylist used by `read_file` / `grep` is intentionally narrow (private keys,
 `.env`, common keystores, `.git\objects`) and does **not** cover files like
 `~/.aws/credentials`, `.npmrc`, or `.docker/config.json`. Outside that list,
@@ -908,14 +975,17 @@ Behavior boundaries collected from the per-tool docs — worth a read before wir
   server only publishes tool annotations (`readOnlyHint` / `destructiveHint`);
   the confirmation dialog is the MCP client's job. Only the deny tier is
   enforced server-side — this is an inherent boundary of MCP annotations.
-- **The transport is simple one-request-per-connection HTTP**: `Connection:
-  close`, no SSE channel, no GET notification stream (405). Concurrency is
-  capped at 64; excess connections get 503 immediately. Fine for a localhost,
-  serially-calling MCP client — do not use it as a high-concurrency web service.
+- **The transport is short request/response HTTP**: HTTP/1.1 Keep-Alive
+  reuse (15 s idle timeout), `Transfer-Encoding: chunked` request bodies and
+  `Expect: 100-continue` are supported, but there is no SSE channel or GET
+  notification stream (405). Concurrency is capped at 64; excess connections
+  get 503 immediately. Fine for a localhost MCP client — do not use it as a
+  high-concurrency web service.
 - **The HTTP server defaults to this machine only**. The bind address defaults
   to the loopback; non-localhost `Origin` headers get 403 (DNS-rebinding
   protection). If you deliberately bind `0.0.0.0`, the endpoint is reachable on
-  the LAN **with no auth** — see "Bind address and credential boundaries"
+  the LAN; authentication is optional and off by default, so set
+  `mcp_auth_token` first — see "Bind address and credential boundaries"
   above. Public remote exposure is not a design goal.
 - **Text only**. `read_file` refuses binary content (by extension and content
   sniffing) and clips lines longer than 16 KiB; `grep` likewise skips binary
@@ -928,9 +998,10 @@ additional grace. An executing host FFI call or Windows/SMB filesystem operation
 must still return safely; deadlines cannot forcibly interrupt these system calls.
 
 Allowlisted browser origins receive an exact `Access-Control-Allow-Origin` and
-`Vary: Origin` on preflight and actual success/error responses. Conflicting HTTP
-lengths, malformed request lines, chunked requests and incomplete bodies are
-rejected; JSON-RPC request envelopes are validated before dispatch.
+`Vary: Origin` on preflight and actual success/error responses. Chunked
+request bodies and `Expect: 100-continue` are accepted; conflicting HTTP
+lengths, malformed request lines and incomplete bodies are rejected, and
+JSON-RPC request envelopes are validated before dispatch.
 
 ### Debugging
 
