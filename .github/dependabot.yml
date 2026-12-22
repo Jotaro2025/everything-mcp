@@ -1,0 +1,20 @@
+# 依赖更新：cargo 依赖与 GitHub Actions（含 SHA 钉住的 action）每周检查一次。
+# windows-sys 等大版本升级由 dependabot 提 PR，CI 的双架构构建 + 测试把关，
+# 不再靠人工想起来才升。
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci

@@ -7,6 +7,12 @@
 一个 Everything 1.5 的进程内插件，把 Everything 的文件搜索能力以 **MCP**（Model
 Context Protocol）接口暴露给 LLM（如 Claude Desktop、Cursor 等）使用。
 
+**当前版本 1.6.0**，安装包从
+[GitHub Releases](https://github.com/Jotaro2025/everything-mcp/releases) 下载
+（x64 / x86 两个 `setup.exe`，见「通过安装包部署」）。需要 Everything 1.5
+（插件 API）；仓库未声明更细的最低小版本，开发与实测基于 1.5.0.1422b，
+低于该版本的兼容性未验证。
+
 ### 特性
 
 - **进程内插件** —— 编译为单个 `everything_mcp.dll`，被 Everything 1.5 通过
@@ -73,24 +79,32 @@ everything-mcp/
 ├── .cargo/config.toml          target-feature=+crt-static（零第三方 DLL 的关键）
 ├── src/
 │   ├── lib.rs                  插件入口 everything_plugin_proc 与 PM_* 分发
+│   ├── content_indexing.rs     选项对话框关闭后应用 Everything 核心设置（内容索引开关）
+│   ├── host_context.rs         读取/转发核心设置时保留显式宿主定位
 │   ├── options.rs              Everything 选项页（启用开关/绑定地址/端口/全局搜索档位/恢复默认）与设置状态机
+│   ├── stats_page.rs           选项对话框 Statistics 只读页（控件/布局/刷新/清空）
 │   ├── plugin/
 │   │   ├── mod.rs              子模块汇总 + PM_* 常量
+│   │   ├── budget.rs           协作式请求预算（读字节/时限记账）
 │   │   ├── diag.rs             磁盘诊断日志（%LOCALAPPDATA%\everything-mcp\plugin.log）
 │   │   ├── ffi_types.rs        #[repr(C)] 类型（Utf8Buf/DbHandle/FileInfoFd...）
 │   │   ├── grep.rs             grep：Everything 选候选 + 正则逐行匹配
 │   │   ├── host.rs             host 函数指针表 + HOST/HOST_LOCK
+│   │   ├── ini_settings.rs     Plugins.ini 设置兜底读取（PM_START 时用）
 │   │   ├── journal.rs          索引日志（index-journal-*.txt）解析与查询
 │   │   ├── read.rs             read_file：单文件正文读取（行窗口 / 大小上限）
 │   │   ├── search.rs           异步搜索 → 同步等待的高层封装（主线程 marshaling）
 │   │   ├── sensitive.rs        敏感路径黑名单（私钥 / .env / 凭据 / .git/objects）
+│   │   ├── sha256.rs           手写 SHA-256（鉴权令牌哈希比对，零第三方 DLL）
 │   │   ├── main_thread.rs      主线程窗口 + PostMessage 任务分发
 │   │   └── state.rs            运行期状态（懒创建的 db/query、关闭标志）
+│   │   ├── stats.rs            每工具调用统计（原子计数 + 批量刷盘 JSONL）
+│   │   └── timefmt.rs          FILETIME → ISO 8601 UTC 时间戳格式化
 │   └── mcp/
 │       ├── mod.rs
 │       ├── protocol.rs         JSON-RPC 2.0 + MCP 双时代类型（2024-11-05 / 2026-07-28）
 │       ├── server.rs           基于 std::net 的 HTTP 服务，按请求协商协议版本、校验 Origin
-│       ├── tools.rs            工具实现（search_in_folder / list_folder / count / index_changes / read_file / grep / search_everywhere / server_diagnostics）
+│       ├── tools.rs            工具实现（search_in_folder / list_folder / count / index_changes / read_file / grep / search_everywhere / server_diagnostics / folder_summary）
 │       └── validate.rs         入参校验与路径规范化（folder 规范化、pattern 校验）
 ├── installer/
 │   ├── build-installers.ps1    一键打包脚本（x64 / x86 两个安装包）
@@ -101,9 +115,17 @@ everything-mcp/
 │   │   └── version.h           版本号（打包时从 Cargo.toml 自动生成）
 │   └── client-config-example.json  MCP 客户端接入示例
 ├── tests/
-│   └── mcp.rs                  MCP 协议层集成测试（cargo test）
+│   ├── mcp.rs                  MCP 协议层集成测试（cargo test）
+│   └── live_host.py            Everything 实机验收脚本（见 docs/LIVE_HOST_TESTING.md）
 ├── docs/
-│   └── PLUGIN_SDK_API_CN.md    插件 SDK 中文 API 参考（含实战踩坑记录）
+│   ├── PLUGIN_SDK_API_CN.md    插件 SDK 中文 API 参考（含实战踩坑记录）
+│   ├── LIVE_HOST_TESTING.md    实机验收说明
+│   └── images/                 README 截图
+├── .github/
+│   ├── workflows/              CI（ci.yml）与发版（release.yml）
+│   └── dependabot.yml          cargo / github-actions 依赖更新
+├── README.md / README.en.md    中英文说明
+├── RELEASE_NOTES.md            发版说明（release.yml 用作 Release 正文）
 ├── reference/                  第三方参考材料（voidtools 官方 C 插件源码，
 │                               不参与本 crate 编译，详见 reference/README.md）
 └── LICENSE
@@ -214,6 +236,7 @@ Everything 官方插件页：<https://www.voidtools.com/support/everything/plugi
 | `mcp_port`    | int    | `8285`        | HTTP 监听端口                 |
 | `mcp_bind`    | string | `127.0.0.1`   | 绑定地址（仅本机访问）        |
 | `mcp_global_search` | int | `0`        | 全局搜索档位：`0` 拒绝（默认，`search_everywhere` 调用一律返回 `GLOBAL_SEARCH_DISABLED`）/ `1` 审核（可用，但工具被标注为需用户确认，客户端先弹权限确认框）/ `2` 允许（直接可用，不弹确认） |
+| `mcp_auth_token` | string | （空）     | 可选 Bearer 鉴权令牌，**默认关闭**：为空时不鉴权；非空时客户端须带 `Authorization: Bearer <令牌>`，缺失/不符返回 `401` + `WWW-Authenticate: Bearer`。可在设置页填写或在 `Plugins.ini` 里配置；落盘只存 SHA-256 哈希（`sha256:<hex>`），旧明文配置会自动迁移；`server_diagnostics.auth_enabled` 回显是否启用 |
 
 此外，设置页还提供「启用内容索引」复选框，直接读写 Everything 的核心设置
 `content_indexing_enabled`（新版 Everything 把它移到了「高级」页）：
@@ -249,7 +272,7 @@ Everything 官方插件页：<https://www.voidtools.com/support/everything/plugi
 或 `%APPDATA%\Everything\Plugins.ini` 的 `[everything_mcp64.dll]` 小节里
 `mcp_enabled=1`）。
 
-接入后 LLM 会自动发现以下**八个**工具：
+接入后 LLM 会自动发现以下**九个**工具：
 
 #### 高频搜索语法速查
 
@@ -393,7 +416,7 @@ gitignore），常见做法：
 （15,567 个候选实测 18.7 s 对 0.30 s），所以能用 grep 就别用它。
 
 **3. 调大 `timeout_ms`。** 收窄后仍超时就加大（默认 10000，必须是
-1..300000 的整数 —— 0 和越界值都会被拒；300000 的上限用于防止单次搜索
+1..60000 的整数 —— 0 和越界值都会被拒；60000 的上限用于防止单次搜索
 长期占住共享查询锁）。
 
 **4. 开内容索引（只对 `content:` 有效）。** 在 Everything 里走
@@ -520,7 +543,15 @@ gitignore），常见做法：
   整行，不会从一行中间切开。
 - **超长行会被裁短**：超过 16384 字符的行裁到上限，裁了几行由 `clipped_lines`
   上报（压缩过的单行 js / 单行 JSON 因此不会一口吃掉整个窗口）。裁过的行仍
-  算一行，`lines_returned` 照常计数。
+  算一行，`lines_returned` 照常计数。要续读被裁掉的后半段，用 `char_offset`
+  （见下）。
+- **`tail_lines` 读末尾**：`tail_lines`（`1..=4000`，受 128 KiB 预算限制）
+  直接返回文件最后 N 行，省得先探总行数再算 `start_line`。它与 `start_line`
+  **互斥**，同传返回 `-32602 INVALID_PARAMS`。
+- **`char_offset` 续读超长单行**：`char_offset`（默认 `0`，0 起的字符偏移）
+  让窗口内每行从该字符位置开始返回，配合 `clipped_lines` 分段读完一行
+  超过 16384 字符的内容（如压缩过的单行 JSON）。它与 `tail_lines` **互斥**
+  （`char_offset > 0` 时同传 `tail_lines` 返回 `-32602 INVALID_PARAMS`）。
 - **分页**：`start_line` 是 1 起的起始行号（默认 1），`max_lines` 是返回行数
   （默认 **2000**、上限 **4000**）。行数是粗筛，**真正的闸门是那 128 KiB 预算** ——
   两者谁先到就停在谁那里，且永远停在整行边界上。响应直接给 `next_start_line`，
@@ -647,7 +678,7 @@ gitignore），常见做法：
 LLM 在工具行为异常时先自查一轮，再决定是重试、换工具还是请用户去设置页处理：
 
 - `server`：插件版本（与 serverInfo 同源）、支持的协议版本、**服务是否真的在
-  监听**（`listening` / `bound_port`）与配置值（`enabled` / `bind` /
+  监听**（`listening` / `bound_port`）与配置值（`enabled` / `bind_scope` /
   `configured_port`）——`listening: false` 说明服务从未启用或 Apply 失败
   （比如端口被占）。
 - `global_search`：`search_everywhere` 的当前档位与一句话说明（拒绝档带开启
@@ -658,6 +689,27 @@ LLM 在工具行为异常时先自查一轮，再决定是重试、换工具还�
   「插件为什么没起来」的第一入口（见「调试」一节）。
 - `stats`：终身计数 —— 总调用、请求数、连接数，以及每个工具的
   `calls` / `ok` / `err` / `avg_ms`。某个工具一直 `err` 是很强的线索。
+
+#### 9. `folder_summary`
+
+目录概览汇总：不用把成千上万条搜索结果拉回来，就能先摸清一个目录的构成
+（多大、多少文件、主要是什么类型、最近动过什么），再决定往哪深挖。
+
+```json
+{ "folder": "D:\\source\\repos\\my-project", "top_extensions": 15 }
+```
+
+- `folder`（必填，绝对路径）递归汇总其下全部已索引项；`exclude` 同其他工具，
+  是排除词数组。`top_extensions`（默认 `15`，范围 `1..=50`）控制扩展名榜
+  长度，`timeout_ms`（默认 `10000`，范围 `1..=60000`）是查询时限。
+- 返回 `total_items`（索引中的总命中数）、`sampled_items`（实际纳入统计的
+  条数，上限 10000）、`truncated`（总数超过采样上限时为 `true`，此时下面的
+  计数与字节数只覆盖采样部分）、`files_count` / `folders_count`、
+  `total_file_bytes`、`newest_modified`（采样内最新修改时间，ISO 8601 UTC），
+  以及 `top_extensions`：按文件数降序（并列时按字节数降序、扩展名升序）的
+  `{extension, count, total_bytes}` 列表，无扩展名的文件记为 `(no ext)`。
+- 结果为空时同样附 `folder_warning` 区分「目录确实是空的」与「路径写错 /
+  未索引」（见下文空结果说明）。
 
 带 `folder` 参数的工具共用的入参规则：`folder` 必须是绝对路径（`C:\…` 或 `\\server\share\…`），
 UNC 网络共享与本地盘同权。搜索范围以 Everything 的索引为准 —— 本地盘自动全收，
@@ -748,7 +800,7 @@ rebinding）；`Mcp-Method` / `Mcp-Name` 镜像头存在时校验与请求体一
 值走 `=?base64?…?=` sentinel；`tools/call` 的参数校验（路径规范化）发生在触达
 Everything 主程序之前，因此非法入参绝不会变成一次真实搜索。
 
-**绑定与凭据边界（请如实评估）**：设置页允许把 `mcp_bind` 改成 `0.0.0.0`（监听所有网卡），但**当前没有鉴权**（无 token / 密码）——只有浏览器带的 `Origin` 校验能挡 DNS rebinding，局域网内的普通 HTTP 客户端仍可直接调用工具。默认请保持 `127.0.0.1`。`read_file` / `grep` 的敏感路径黑名单有意偏窄（拦私钥、`.env`、常见密钥库、`.git\objects`），**不**拦 `~/.aws/credentials`、`.npmrc`、`.docker/config.json` 这类「可能含 token 的配置文件」；除黑名单外，工具可读 Everything 进程有权读的任意路径。
+**绑定与凭据边界（请如实评估）**：设置页允许把 `mcp_bind` 改成 `0.0.0.0`（监听所有网卡）。鉴权是**可选的、默认关闭**：`mcp_auth_token` 为空（默认）时不鉴权，只有浏览器带的 `Origin` 校验能挡 DNS rebinding，局域网内的普通 HTTP 客户端可直接调用工具；在 `Plugins.ini` 里配置非空 `mcp_auth_token` 后，客户端须带 `Authorization: Bearer <令牌>`，缺失或不符返回 `401 Unauthorized` + `WWW-Authenticate: Bearer`（`server_diagnostics.auth_enabled` 可确认是否生效）。即便开启鉴权，默认仍请保持 `127.0.0.1`，不要把端点暴露到公网。`read_file` / `grep` 的敏感路径黑名单有意偏窄（拦私钥、`.env`、常见密钥库、`.git\objects`），也拦 `.npmrc`、`.docker/config.json`、`.kube/config`、`.git/config`、MCP 客户端配置等常见含 token 文件，并拒绝 ADS 流语法（`文件::$DATA`）、设备路径与 UNC 直读；除黑名单外，工具可读 Everything 进程有权读的任意路径。
 
 ### 已知限制
 
@@ -766,7 +818,7 @@ Everything 主程序之前，因此非法入参绝不会变成一次真实搜索
   固有边界。
 - **传输是短请求/应答型 HTTP**：支持 HTTP/1.1 Keep-Alive 连接复用（空闲 15 秒）、`Transfer-Encoding: chunked` 与 `Expect: 100-continue`，但不提供 SSE 长连接通道或 GET 通知流（405）。并发上限 64，超出直接 503。
 - **HTTP 服务器默认只服务本机**。绑定地址默认回环；带非 localhost `Origin`
-  头的请求一律 403（防 DNS rebinding）。若主动绑到 `0.0.0.0`，建议在 `Plugins.ini` 的 `[everything_mcp64.dll]`（或 `32`）段配置 `mcp_auth_token=<token>` 启用 Bearer 鉴权（未配置时无鉴权）。远程公开暴露不在设计目标内。
+  头的请求一律 403（防 DNS rebinding）。鉴权可选、默认关闭：若主动绑到 `0.0.0.0`，请在 `Plugins.ini` 的 `[everything_mcp64.dll]`（或 `32`）段配置非空 `mcp_auth_token` 并让客户端带 `Authorization: Bearer <令牌>`；未配置时局域网客户端可直接调用工具，公网暴露不在设计目标内。
 - **只处理文本**。`read_file` 拒绝二进制内容（按扩展名与内容双重嗅探），
   行长超 16 KiB 截断；`grep` 同样跳过二进制文件与超过 8 MiB 的文件。
 

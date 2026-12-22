@@ -475,9 +475,24 @@ fn scan_candidates_budgeted(
                         })
                     })
                     .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("grep prefetch worker panicked"))
+                // join 失败（worker panic）映射成该文件的读取错误，
+                // 按 files_skipped 跳过 —— 绝不 expect：panic=abort
+                // 的 release 构建里一次 panic 就带走宿主进程。
+                batch
+                    .iter()
+                    .zip(handles)
+                    .map(|(&path, h)| {
+                        h.join().unwrap_or_else(|_| PrefetchItem {
+                            path,
+                            result: Err(read::ReadError {
+                                code: read::ERR_READ_FAILED,
+                                message: "grep prefetch worker panicked".into(),
+                                path: Some(path.clone()),
+                            }),
+                            local_bytes: 0,
+                            local_stop: None,
+                        })
+                    })
                     .collect()
             })
         } else {

@@ -105,7 +105,8 @@ impl Action {
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
     pub action: Option<Action>,
-    /// 完整路径前缀，不区分大小写（`D:\src` 命中 `D:\src\...` 下的一切）。
+    /// 完整路径前缀，不区分大小写（`D:\src` 命中其自身与 `D:\src\...`
+    /// 下的一切，但不命中兄弟目录 `D:\src-old\...`，见 `path_in_prefix`）。
     pub path: Option<String>,
     /// 文件名子串，不区分大小写；重命名条目同时匹配新名字。
     pub name: Option<String>,
@@ -313,20 +314,6 @@ fn action_implies_folder(raw: &str) -> bool {
     folder_keywords_lower()
         .iter()
         .any(|k| lower.contains(k.as_str()))
-}
-
-/// 大小写不敏感的 `starts_with`。两边都 ASCII 时逐字节比对、零分配；
-/// 含非 ASCII 时退回 `to_lowercase`（Unicode 大小写折叠无法零分配完成）。
-/// `needle` 需调用方预先小写化（与原实现的比较语义一致）。
-fn starts_with_ci(hay: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if hay.is_ascii() && needle.is_ascii() {
-        let (h, n) = (hay.as_bytes(), needle.as_bytes());
-        return h.len() >= n.len() && h[..n.len()].eq_ignore_ascii_case(n);
-    }
-    hay.to_lowercase().starts_with(needle)
 }
 
 /// 大小写不敏感的 `contains`。ASCII 走零分配逐字节比对，非 ASCII 退回
@@ -651,8 +638,20 @@ fn query_directory(
     }
 
     // 按 since/until 收窄候选文件。日期字符串字典序即时间序。
-    let since_day = filter.since.as_deref().map(|s| s[..10].to_string());
-    let until_day = filter.until.as_deref().map(|s| s[..10].to_string());
+    // get(..10) 而不是 [..10]：Filter 正常经 tools 层规范化成定宽串，
+    // 但绕过规范化传入多字节串时切片会 panic —— panic=abort 下
+    // 那会带走宿主。取不到日期前缀就按不收窄文件范围处理，
+    // 逐条的 since/until 比较仍在 matches_filter 里生效。
+    let since_day = filter
+        .since
+        .as_deref()
+        .and_then(|s| s.get(..10))
+        .map(str::to_string);
+    let until_day = filter
+        .until
+        .as_deref()
+        .and_then(|s| s.get(..10))
+        .map(str::to_string);
     let selected: Vec<&(String, PathBuf)> = files
         .iter()
         .filter(|(day, _)| {
@@ -848,6 +847,31 @@ fn normalize_prefix(p: &str) -> String {
     out
 }
 
+/// 路径是否落在前缀目录内（大小写不敏感）。
+///
+/// `prefix` 须已规范化并小写化、无尾斜杠（盘符根经
+/// `normalize_prefix` + 去尾斜杠后是 `d:` 形态）。判定规则：
+/// 路径恰等于前缀，或前缀之后紧跟反斜杠 —— 只做 `starts_with`
+/// 会把兄弟目录误伤进来（前缀 `d:\\src` 命中 `d:\\src-old\\file`）。
+/// 盘符根 `d:` 靠同一条规则成立：`d:\\anything` 的下一字符是 `\\`，
+/// 而 `d:evil`（相对盘符路径，日志里不会出现）下一字符不是，不命中。
+/// 非 ASCII 时小写化整条路径再判边界（小写化可能改变字节长度，
+/// 不能拿原路径的字节偏移套）。
+fn path_in_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    if path.is_ascii() && prefix.is_ascii() {
+        let (h, n) = (path.as_bytes(), prefix.as_bytes());
+        return h.len() >= n.len()
+            && h[..n.len()].eq_ignore_ascii_case(n)
+            && (h.len() == n.len() || h[n.len()] == b'\\');
+    }
+    let lowered = path.to_lowercase();
+    lowered.starts_with(prefix)
+        && (lowered.len() == prefix.len() || lowered.as_bytes()[prefix.len()] == b'\\')
+}
+
 /// 单条过滤判定。
 fn matches_filter(
     c: &Change,
@@ -872,7 +896,7 @@ fn matches_filter(
         }
     }
     if let Some(p) = path_prefix {
-        if !starts_with_ci(&c.path, p) {
+        if !path_in_prefix(&c.path, p) {
             return false;
         }
     }
@@ -1344,17 +1368,13 @@ mod tests {
     #[test]
     fn ci_helpers_fold_ascii_in_place_and_fall_back_for_non_ascii() {
         // ASCII 快路径：逐字节比对，大小写不敏感，零分配。
-        assert!(starts_with_ci("C:\\Windows\\System32", "c:\\windows"));
-        assert!(!starts_with_ci("C:\\Users", "c:\\windows"));
         assert!(contains_ci("C:\\Program Files\\App", "program files"));
         assert!(!contains_ci("C:\\Program Files\\App", "programzz"));
         // 非 ASCII 兜底：to_lowercase 分支（路径与过滤词都可能是中文）。
         assert!(contains_ci("D:\\资料\\文件夹测试", "文件夹"));
-        assert!(starts_with_ci("D:\\资料\\文件夹测试", "d:\\资料"));
-        assert!(!starts_with_ci("D:\\资料\\文件夹测试", "d:\\下载"));
         // 空过滤词视为命中；needle 比 haystack 长时不命中、不 panic。
+        // （前缀判定见 path_in_prefix 的专项测试。）
         assert!(contains_ci("anything", ""));
-        assert!(starts_with_ci("anything", ""));
         assert!(!contains_ci("ab", "abcdef"));
     }
 
@@ -1389,6 +1409,36 @@ mod tests {
         f.since = None;
         f.until = Some("2026-09-23 11:18:43".to_string());
         assert!(!matches_filter(&c, &f, None, None));
+    }
+
+    #[test]
+    fn path_prefix_does_not_match_sibling_directories() {
+        // 前缀 d:\\src：自身与子孙命中，兄弟目录不误伤。
+        assert!(path_in_prefix(r"D:\src", r"d:\src"));
+        assert!(path_in_prefix(r"D:\src\file.txt", r"d:\src"));
+        assert!(path_in_prefix(r"D:\SRC\Sub\file.txt", r"d:\src"));
+        assert!(!path_in_prefix(r"D:\src-old\file.txt", r"d:\src"));
+        assert!(!path_in_prefix(r"D:\src2", r"d:\src"));
+        assert!(!path_in_prefix(r"E:\src\file.txt", r"d:\src"));
+        // 盘符根（规范化后是 "d:"）：整盘命中，相对盘符形态不命中。
+        assert!(path_in_prefix(r"D:\anything\file.txt", "d:"));
+        assert!(path_in_prefix(r"D:\", "d:"));
+        assert!(!path_in_prefix(r"D:relative\file.txt", "d:"));
+        assert!(!path_in_prefix(r"E:\file.txt", "d:"));
+        // UNC 前缀同样要边界。
+        assert!(path_in_prefix(
+            r"\\server\share\proj\a.txt",
+            r"\\server\share\proj"
+        ));
+        assert!(!path_in_prefix(
+            r"\\server\share\proj-old\a.txt",
+            r"\\server\share\proj"
+        ));
+        // 非 ASCII 路径走小写化分支，边界判定不变。
+        assert!(path_in_prefix(r"D:\资料\文件.txt", r"d:\资料"));
+        assert!(!path_in_prefix(r"D:\资料夹\文件.txt", r"d:\资料"));
+        // 空前缀视为不限制。
+        assert!(path_in_prefix(r"D:\anything", ""));
     }
 
     #[test]

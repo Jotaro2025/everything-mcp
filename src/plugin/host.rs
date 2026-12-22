@@ -12,7 +12,9 @@
 //!   4. 一个进程级 `OnceLock<Host>`，作为整个插件的 host 接口入口。
 //!
 //! 安全约定：
-//!   - 所有指针在 PM_INIT 之后才可用，在此之前调用 host 函数会 panic；
+//!   - 所有指针在 PM_INIT 之后才可用；在此之前 [`Host::get`] 返回 `None`，
+//!     调用方必须 fail-closed（返回错误/默认值），绝不能 panic —— release
+//!     构建是 `panic = "abort"`，一次 panic 就会带走宿主 Everything 进程；
 //!   - 主程序的这些函数**不是**线程安全的（共享 Everything 主线程状态），
 //!     调用前必须持有 `HOST_LOCK`（一个进程级 Mutex）。
 
@@ -368,6 +370,19 @@ impl Host {
     ///
     /// 返回 `Ok(())` 表示所有**强制**函数都获取成功；
     /// 任一强制函数不存在则返回 `Err(name)`，主程序应当拒绝加载本插件。
+    pub fn install(get_proc_address: GetProcAddressFn) -> Result<(), &'static str> {
+        super::diag::write("PM_INIT begin");
+        let host = Self::resolve(get_proc_address)?;
+        // 安装到全局表。如果已经被填充（理论上不应发生），保留旧值。
+        let _ = HOST.set(host);
+        Ok(())
+    }
+
+    /// 按名称索取所有函数指针，组装成一张 [`Host`] 表（不写全局槽位）。
+    ///
+    /// 与 [`Host::install`] 分开是为了可测：单测可以喂假的
+    /// `get_proc_address` 验证强制/可选函数的解析结果，而不会把假指针
+    /// 写进进程级 `HOST` 污染同进程的其它测试。
     ///
     /// 下面的 `req!` / `opt!` 宏用 `transmute::<*mut c_void, _>` 填 `Host` 的
     /// 字段 —— 目标类型由字段声明唯一确定。clippy 的
@@ -375,9 +390,8 @@ impl Host {
     /// 再抄一遍（几十处），而抄错在 FFI 里是**运行时崩溃**而非编译错误，
     /// 比 `_` 更危险。这里保持 `_`，让字段声明做单一事实来源。
     #[allow(clippy::missing_transmute_annotations)]
-    pub fn install(get_proc_address: GetProcAddressFn) -> Result<(), &'static str> {
+    fn resolve(get_proc_address: GetProcAddressFn) -> Result<Host, &'static str> {
         let mut host = Host::default();
-        super::diag::write("PM_INIT begin");
 
         // 强制函数 —— 任一缺失即失败。
         // 使用闭包简化和统一错误处理。
@@ -386,7 +400,7 @@ impl Host {
                 // concat! 要求字面量参数 —— 因此 $name 必须是字符串字面量。
                 let p = unsafe { get_proc_address(concat!($name, "\0").as_ptr()) };
                 super::diag::write(&format!(
-                    "  resolve {}: {}",
+                    " resolve {}: {}",
                     $name,
                     if p.is_null() { "MISSING" } else { "ok" }
                 ));
@@ -500,15 +514,15 @@ impl Host {
             "os_expand_dialog_text_logical_wide_no_prefix"
         );
 
-        // 安装到全局表。如果已经被填充（理论上不应发生），保留旧值。
-        let _ = HOST.set(host);
-        Ok(())
+        Ok(host)
     }
 
-    /// 取全局 host 表的引用。必须在 PM_INIT 之后调用。
-    pub fn get() -> &'static Host {
+    /// 取全局 host 表的引用。PM_INIT 之前（或 PM_INIT 解析失败时）返回
+    /// `None` —— 调用方必须 fail-closed（报错/返回默认值/直接返回），
+    /// 绝不能 panic：release 是 `panic = "abort"`，panic 会直接终止
+    /// 宿主 Everything 进程，`catch_unwind` 在 abort 下也救不回来。
+    pub fn get() -> Option<&'static Host> {
         HOST.get()
-            .expect("HOST not initialized; PM_INIT not received")
     }
 
     /// 输出一行调试日志到主程序的调试输出窗口。
@@ -529,5 +543,67 @@ impl Host {
             // 比 b"%s\0" 多一层保障：NUL 由字面量保证，不会漏写。
             unsafe { dp(c"%s".to_bytes().as_ptr(), bytes.as_ptr()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 假 get_proc_address：所有函数都「存在」，返回一个非空哑指针。
+    /// 只验证解析逻辑，绝不调用这些指针。
+    unsafe extern "system" fn fake_all(_name: *const u8) -> *mut c_void {
+        core::ptr::NonNull::<c_void>::dangling().as_ptr()
+    }
+
+    /// 假 get_proc_address：什么都不存在。
+    unsafe extern "system" fn fake_none(_name: *const u8) -> *mut c_void {
+        core::ptr::null_mut()
+    }
+
+    /// 假 get_proc_address：只缺一个强制函数 property_get_builtin_type。
+    unsafe extern "system" fn fake_missing_property(name: *const u8) -> *mut c_void {
+        let name = unsafe { std::ffi::CStr::from_ptr(name as *const core::ffi::c_char) };
+        if name.to_bytes() == b"property_get_builtin_type" {
+            core::ptr::null_mut()
+        } else {
+            core::ptr::NonNull::<c_void>::dangling().as_ptr()
+        }
+    }
+
+    /// 假 get_proc_address：只缺可选函数 db_query_cancel。
+    unsafe extern "system" fn fake_missing_optional(name: *const u8) -> *mut c_void {
+        let name = unsafe { std::ffi::CStr::from_ptr(name as *const core::ffi::c_char) };
+        if name.to_bytes() == b"db_query_cancel" {
+            core::ptr::null_mut()
+        } else {
+            core::ptr::NonNull::<c_void>::dangling().as_ptr()
+        }
+    }
+
+    #[test]
+    fn resolve_accepts_full_host_table() {
+        let host = Host::resolve(fake_all).expect("全部函数存在时应解析成功");
+        assert!(host.mem_alloc.is_some());
+        assert!(host.db_query_search.is_some());
+        assert!(host.property_get_builtin_type.is_some());
+    }
+
+    #[test]
+    fn resolve_rejects_missing_required_function() {
+        // 第一个强制函数就缺失 —— 报它的名字，PM_INIT 据此拒绝加载。
+        assert_eq!(Host::resolve(fake_none).err(), Some("mem_alloc"));
+        // 靠后的强制函数缺失同样拒绝（排序属性指针传 NULL 会崩宿主）。
+        assert_eq!(
+            Host::resolve(fake_missing_property).err(),
+            Some("property_get_builtin_type")
+        );
+    }
+
+    #[test]
+    fn resolve_tolerates_missing_optional_function() {
+        let host = Host::resolve(fake_missing_optional).expect("可选函数缺失不应拒绝加载");
+        assert!(host.db_query_cancel.is_none());
+        assert!(host.db_query_search.is_some());
     }
 }

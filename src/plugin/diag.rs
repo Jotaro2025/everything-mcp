@@ -32,7 +32,12 @@ const LOG_MAX_BYTES: u64 = 1 << 20; // 1 MiB
 /// 热路径开关。OnceLock 保证环境变量只读一次。
 static VERBOSE: OnceLock<bool> = OnceLock::new();
 
-fn verbose_enabled() -> bool {
+/// 热路径日志是否开启。调用方拼日志字符串前应先查它做惰性求值：
+/// `if diag::verbose_enabled() { diag::verbose(&format!(...)) }`
+/// —— 否则 format! 在每次调用时都执行，verbose 关着也白拼。
+/// （不把 verbose 改成闭包签名：调用方分布在 lib/search/
+/// main_thread，改签名要波及那些文件；暴露开关是等价的低风险做法。）
+pub fn verbose_enabled() -> bool {
     *VERBOSE.get_or_init(|| {
         std::env::var("EVERYTHING_MCP_DIAG")
             .map(|v| !v.is_empty() && v != "0")

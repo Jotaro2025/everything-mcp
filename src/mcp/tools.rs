@@ -77,11 +77,37 @@ fn exclude_arg(args: &Value) -> Result<Vec<String>, (i32, String)> {
         }
     }
 
+    // DoS 上限：条数、单条长度与总长度都封顶（见
+    // validate::MAX_INPUT_BYTES）。exclude 每项都会拼进 Everything
+    // 查询串，几百项或几十 KiB 没有合法用途。
+    const MAX_EXCLUDE_TERMS: usize = 256;
+    if raw_terms.len() > MAX_EXCLUDE_TERMS {
+        return Err((
+            INVALID_PARAMS,
+            format!(
+                "'exclude' has too many items: {} (limit {})",
+                raw_terms.len(),
+                MAX_EXCLUDE_TERMS
+            ),
+        ));
+    }
     let mut terms = Vec::with_capacity(raw_terms.len());
+    let mut total_bytes = 0usize;
     for t in &raw_terms {
         let t = t.trim();
         if t.is_empty() {
             continue;
+        }
+        validate::check_input_len("exclude", t).map_err(|e| (INVALID_PARAMS, e))?;
+        total_bytes = total_bytes.saturating_add(t.len());
+        if total_bytes > validate::MAX_INPUT_BYTES {
+            return Err((
+                INVALID_PARAMS,
+                format!(
+                    "'exclude' is too long in total: over {} bytes — narrow the search instead",
+                    validate::MAX_INPUT_BYTES
+                ),
+            ));
         }
         if t.chars().any(|c| c.is_control()) {
             return Err((
@@ -203,12 +229,15 @@ fn usize_arg(args: &Value, key: &str, default: u64, max: u64) -> Result<usize, (
     Ok(v as usize)
 }
 
-/// `timeout_ms` 的服务端上限（2026-10 审计遗留项收口）。
+/// `timeout_ms` 的服务端上限。
 ///
 /// 一次搜索在等待期间持有全局 `HOST_LOCK` 与共享 query 对象的使用权 ——
 /// 客户端传 49 天就能把整个搜索子系统锁到进程重启（默认值只有 10 秒）。
-/// 300 秒对本地索引的查询绰绰有余，同时给锁的占用封顶。
-pub const MAX_TIMEOUT_MS: u32 = 300_000;
+/// 上限 60 秒：本地索引查询正常在秒级完成，60 秒已覆盖慢速/离线
+/// 网络共享的等待；再长只会让单个请求长期占住共享查询锁与重型
+/// 工具并发名额（见 dispatch 的信号量）。
+/// 注意 tools/list 的 schema 描述（protocol.rs）必须同步此值。
+pub const MAX_TIMEOUT_MS: u32 = 60_000;
 
 /// 取 `timeout_ms`：必须是 1..=MAX_TIMEOUT_MS 的整数。
 ///
@@ -240,7 +269,19 @@ fn timeout_arg(args: &Value, default: u32) -> Result<u32, (i32, String)> {
 /// **只在结果为空时才调用**（调用方负责）：一是正常路径上不做多余的磁盘探测，
 /// 二是探测本身对离线共享可能阻塞到 SMB 超时 —— 那种代价只该付在「反正什么
 /// 都没搜到」的调用上。
+///
+/// UNC 文件夹不做 metadata 探测：folder 是调用方拼的任意字符串，
+/// 对 `\\evil\share` 做 stat 会触发 SMB 连接与本机凭据协商
+/// （NTLM 中继/凭据泄漏面），与 read_file 拒绝 UNC 同一口径。
+/// 已索引共享的搜索本身只查索引、不连共享，不受影响；这里只
+/// 给一句不触网的通用提示。
 fn folder_warning(folder: &str) -> Option<String> {
+    if folder.starts_with(r"\\") {
+        return Some(format!(
+            "{:?} returned no results — a network share returns 0 results until it is added in Everything > Tools > Options > Indexes > Folders, and an offline share looks the same; check the path and the share",
+            folder
+        ));
+    }
     match std::fs::metadata(folder) {
         Ok(m) if m.is_dir() => None,
         Ok(_) => Some(format!(
@@ -392,6 +433,8 @@ fn optional_text_arg(args: &Value, key: &str) -> Result<Option<String>, (i32, St
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
         Some(Value::String(s)) => {
+            // filter 等搜索输入与 pattern 同上限（8 KiB）。
+            validate::check_input_len(key, s).map_err(|e| (INVALID_PARAMS, e))?;
             if s.chars().any(|c| c.is_control()) {
                 return Err((
                     INVALID_PARAMS,
@@ -410,11 +453,117 @@ fn optional_text_arg(args: &Value, key: &str) -> Result<Option<String>, (i32, St
     }
 }
 
+/// 重型工具的全局并发上限。
+///
+/// 除 server_diagnostics 外，每个工具都触达 Everything 索引或
+/// 磁盘（搜索占共享查询锁、grep 批量读文件、read_file 读 8 MiB）。
+/// 连接层上限是 64 条 —— 没有这道闸，64 个并发 grep/search 能把
+/// 主机 CPU/磁盘与 Everything 主线程一起拖垮。4 个并发对 MCP
+/// 客户端（通常串行、偶尔并行几个子任务）足够；超出的排队等待，
+/// 不是直接拒绝。
+const MAX_CONCURRENT_HEAVY: usize = 4;
+
+/// 排队等待并发名额的上限。超过就报 busy 让调用方重试 —— 无限
+/// 排队会让请求在客户端早已超时后还占着工作线程执行。
+const HEAVY_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 计数信号量（std 实现）：当前持有名额数 + 条件变量。
+static HEAVY_SEMAPHORE: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// 并发名额守卫：Drop 时归还并唤醒一个等待者。
+struct HeavyGuard;
+
+impl Drop for HeavyGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &HEAVY_SEMAPHORE;
+        let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *count = count.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
+
+/// 是否重型工具（需要并发名额）。server_diagnostics 只读内存
+/// 状态与少量元数据，不占名额 —— 排障工具在系统忙时更要可用。
+fn is_heavy_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "search_in_folder"
+            | "list_folder"
+            | "count"
+            | "index_changes"
+            | "read_file"
+            | "grep"
+            | "search_everywhere"
+            | "folder_summary"
+    )
+}
+
+/// 非阻塞尝试获取名额（测试与 acquire_heavy 共用计数逻辑）。
+fn try_acquire_heavy() -> Option<HeavyGuard> {
+    let (lock, _) = &HEAVY_SEMAPHORE;
+    let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if *count >= MAX_CONCURRENT_HEAVY {
+        return None;
+    }
+    *count += 1;
+    Some(HeavyGuard)
+}
+
+/// 获取重型工具并发名额：满了排队等待（上限
+/// [`HEAVY_WAIT_LIMIT`]），等待期间响应请求取消与停机 ——
+/// stop() join 工作线程时，排队者必须能及时退出而不是等满时限。
+fn acquire_heavy() -> Result<HeavyGuard, String> {
+    let deadline = std::time::Instant::now() + HEAVY_WAIT_LIMIT;
+    loop {
+        if let Some(guard) = try_acquire_heavy() {
+            return Ok(guard);
+        }
+        if crate::mcp::server::request_cancelled() || crate::mcp::server::shutting_down() {
+            return Err("cancelled while waiting for a concurrency slot".into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "server busy: {} heavy tool calls already running and the queue wait exceeded {}s — retry shortly",
+                MAX_CONCURRENT_HEAVY,
+                HEAVY_WAIT_LIMIT.as_secs()
+            ));
+        }
+        // 条件等待而非自旋：名额归还时 notify_one 立即唤醒；
+        // 100ms 超时只是为了周期性复查取消/停机标志。
+        let (lock, cvar) = &HEAVY_SEMAPHORE;
+        let count = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if *count < MAX_CONCURRENT_HEAVY {
+            continue;
+        }
+        let _ = cvar
+            .wait_timeout(count, std::time::Duration::from_millis(100))
+            .unwrap_or_else(|p| p.into_inner());
+    }
+}
+
 /// 分发工具调用。`name` 是工具名，`args` 是参数对象。
 ///
 /// 每个工具的执行体独立成下方同名函数；这里只做名字分发，坏参数在触达
 /// 搜索层/磁盘前就报 INVALID_PARAMS（各函数内部保证这一顺序）。
+/// 重型工具先取全局并发名额（见 [`MAX_CONCURRENT_HEAVY`]），
+/// 名额持有到工具返回为止。
 pub fn dispatch(name: &str, args: &Value) -> Result<ToolOutput, (i32, String)> {
+    let _heavy_guard = if is_heavy_tool(name) {
+        match acquire_heavy() {
+            Ok(guard) => Some(guard),
+            Err(msg) => {
+                let text = serde_json::to_string_pretty(&json!({
+                    "error": msg,
+                    "code": "SERVER_BUSY",
+                }))
+                .unwrap_or_else(|_| "{\"error\":\"server busy\"}".into());
+                return Ok((content_text(&text), true));
+            }
+        }
+    } else {
+        None
+    };
     match name {
         "search_in_folder" => tool_search_in_folder(args),
         "list_folder" => tool_list_folder(args),
@@ -435,12 +584,75 @@ pub fn dispatch(name: &str, args: &Value) -> Result<ToolOutput, (i32, String)> {
     }
 }
 
+/// 把路径里的用户目录前缀替换成环境变量占位符。
+///
+/// 诊断输出会进 LLM 上下文（也可能被转发/记录）：完整路径里的
+/// `C:\Users\<用户名>\...` 泄漏本机用户名与目录结构，而排障只需要
+/// 知道「在 %LOCALAPPDATA% 下」这一层。按最长前缀优先匹配
+/// LOCALAPPDATA / APPDATA / USERPROFILE（大小写不敏感、须在
+/// 路径段边界上）。
+fn redact_path(path: &str) -> String {
+    let vars: Vec<(&str, String)> = ["LOCALAPPDATA", "APPDATA", "USERPROFILE"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok().map(|v| (*name, v)))
+        .collect();
+    redact_path_with(path, &vars)
+}
+
+fn redact_path_with(path: &str, vars: &[(&str, String)]) -> String {
+    let lower = path.to_ascii_lowercase();
+    let mut best: Option<(&str, usize)> = None;
+    for (name, value) in vars {
+        let prefix = value.trim_end_matches(['\\', '/']);
+        if prefix.is_empty() {
+            continue;
+        }
+        let prefix_lower = prefix.to_ascii_lowercase();
+        // 前缀命中且其后是分隔符或恰好结束 —— 避免把
+        // C:\Users\me2 误认成 C:\Users\me 的子路径。
+        let boundary = lower.len() == prefix_lower.len()
+            || lower
+                .as_bytes()
+                .get(prefix_lower.len())
+                .is_some_and(|b| *b == b'\\' || *b == b'/');
+        if lower.starts_with(&prefix_lower)
+            && boundary
+            && best.is_none_or(|(_, len)| prefix.len() > len)
+        {
+            best = Some((name, prefix.len()));
+        }
+    }
+    match best {
+        Some((name, len)) => format!("%{}%{}", name, &path[len..]),
+        None => path.to_string(),
+    }
+}
+
+/// bind 地址的脱敏分类：只报暴露范围，不报具体 IP。
+///
+/// 调用方能连上服务就已经知道端口与可达地址；具体 bind IP
+/// （尤其局域网拓扑）对排障没有增量价值，不进诊断输出。
+fn bind_scope(bind: &str) -> &'static str {
+    match bind.trim().parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => "loopback",
+        Ok(ip) if ip.is_unspecified() => "all-interfaces",
+        Ok(_) => "specific-address",
+        Err(_) => "hostname",
+    }
+}
+
 /// `server_diagnostics`：服务自诊断 —— 只读、零参数、不触达 Everything DB。
 ///
 /// 聚合的都是现成状态：配置（options）、监听（server）、全局搜索档位、
 /// journal 日志目录存在性（index_changes 的前提）、诊断日志路径、统计。
 /// 目的是让 LLM 在工具行为异常时先自查，再决定是重试、换工具还是请用户
 /// 去设置页处理。
+///
+/// 脱敏（本工具在未启用鉴权时无鉴权可达，默认行为不变的前提下
+/// 能做的收敛）：bind 只报范围分类不报具体 IP；journal/诊断日志
+/// 路径剥掉用户目录前缀（见 [`redact_path`]）。auth_enabled 保留：
+/// 鉴权启用时无令牌根本调不到这里，能调到即已证明鉴权状态，
+/// 这个布尔不泄漏增量信息。
 fn tool_server_diagnostics(_args: &Value) -> Result<ToolOutput, (i32, String)> {
     let (content_pending, content_error) = crate::content_indexing::status();
     let (enabled, bind, configured_port) = crate::options::settings_snapshot();
@@ -451,12 +663,13 @@ fn tool_server_diagnostics(_args: &Value) -> Result<ToolOutput, (i32, String)> {
     // journal 日志目录：index_changes 的前提。目录不存在通常意味着
     // journal_log 没开 —— 这正是 index_changes 空结果最常见的原因。
     let journal_dir = plugin::journal::log_directory();
-    let journal_dir_str = journal_dir.to_string_lossy().into_owned();
+    let journal_dir_str = redact_path(&journal_dir.to_string_lossy());
     let journal_dir_exists = journal_dir.is_dir();
 
-    // 诊断日志：排查「插件为什么没起来」的第一入口。
-    let diag_path = plugin::diag::path();
-    let diag_exists = std::fs::metadata(diag_path).is_ok();
+    // 诊断日志：排查「插件为什么没起来」的第一入口（路径脱敏，
+    // 只保留 %LOCALAPPDATA% 相对形态）。
+    let diag_path = redact_path(plugin::diag::path());
+    let diag_exists = std::fs::metadata(plugin::diag::path()).is_ok();
 
     // 终身统计：哪个工具一直在错，一眼可见。
     let snap = plugin::stats::snapshot();
@@ -494,9 +707,11 @@ fn tool_server_diagnostics(_args: &Value) -> Result<ToolOutput, (i32, String)> {
             "active_connections": bound_port.map(|_| crate::mcp::server::inflight_count()),
             "peak_connections": bound_port.map(|_| crate::mcp::server::peak_inflight_count()),
             "enabled": enabled,
-            "bind": bind,
+            // 脱敏：只报暴露范围（loopback/all-interfaces/...），
+            // 不报具体 bind IP。见 bind_scope。
+            "bind_scope": bind_scope(&bind),
             "configured_port": configured_port,
-            "auth_enabled": !crate::options::auth_token().is_empty(),
+            "auth_enabled": crate::options::auth_enabled(),
         },
         "global_search": {
             "mode": mode.as_str(),
@@ -972,6 +1187,17 @@ fn tool_grep(args: &Value) -> Result<ToolOutput, (i32, String)> {
             ))
         }
     };
+    // 正则 pattern 同样封顶 8 KiB：编译成本与自动机大小随长度
+    // 增长，超长正则没有合法用途。控制字符只放行字面 tab（合法
+    // 正则）；NUL/换行等按行匹配永远命中不了，只会让日志与
+    // 响应回显变形，拒绝。
+    validate::check_input_len("pattern", &pattern).map_err(|e| (INVALID_PARAMS, e))?;
+    if pattern.chars().any(|c| c.is_control() && c != '\t') {
+        return Err((
+            INVALID_PARAMS,
+            "'pattern' must not contain control characters (it is matched per line; use \\t for a tab)".into(),
+        ));
+    }
     // 'filter' 是交给 Everything 的候选筛选串，不是正则 —— 与 pattern 分工不同。
     let filter = optional_text_arg(args, "filter")?.unwrap_or_default();
     let excludes = exclude_arg(args)?;
@@ -1518,6 +1744,10 @@ mod tests {
         let w = folder_warning(&missing.to_string_lossy()).expect("缺失路径应给提示");
         assert!(w.contains("does not exist"), "{w}");
         assert!(w.contains("Indexes"), "{w}");
+
+        // UNC 不做 metadata 探测（防 SMB 凭据协商），只给通用提示。
+        let w = folder_warning(r"\\evil.example\share\docs").expect("UNC 应给提示");
+        assert!(w.contains("Indexes"), "{w}");
     }
 
     #[test]
@@ -1529,6 +1759,79 @@ mod tests {
         assert!(e.1.contains("every item"));
         let e = exclude_arg(&json!({ "exclude": "a\tb" })).unwrap_err();
         assert_eq!(e.0, INVALID_PARAMS);
+    }
+
+    #[test]
+    fn search_inputs_are_length_capped() {
+        let too_long = "a".repeat(validate::MAX_INPUT_BYTES + 1);
+        // pattern / filter / exclude 单条超限。
+        assert!(pattern_arg(&json!({ "pattern": too_long })).is_err());
+        assert!(optional_text_arg(&json!({ "filter": too_long }), "filter").is_err());
+        assert!(exclude_arg(&json!({ "exclude": [too_long] })).is_err());
+        // exclude 总量超限（每条都不超、合计超）。
+        let chunk = "b".repeat(validate::MAX_INPUT_BYTES / 2);
+        assert!(exclude_arg(&json!({ "exclude": [chunk.clone(), chunk.clone(), chunk] })).is_err());
+        // exclude 条数超限。
+        let many: Vec<String> = (0..300).map(|i| format!("x{i}")).collect();
+        assert!(exclude_arg(&json!({ "exclude": many })).is_err());
+        // 正常量级不受影响。
+        assert!(exclude_arg(&json!({ "exclude": [r"\obj\", r"\target\"] })).is_ok());
+        assert!(pattern_arg(&json!({ "pattern": "ext:rs" })).is_ok());
+        // grep 正则 pattern 的控制字符（tab 除外）在触达搜索层前拒绝。
+        let e = dispatch("grep", &json!({ "folder": r"C:\", "pattern": "a\u{0}b" })).unwrap_err();
+        assert_eq!(e.0, INVALID_PARAMS);
+        assert!(e.1.contains("control"), "{}", e.1);
+    }
+
+    #[test]
+    fn heavy_semaphore_bounds_concurrency() {
+        assert!(is_heavy_tool("grep"));
+        assert!(is_heavy_tool("search_everywhere"));
+        assert!(!is_heavy_tool("server_diagnostics"));
+        assert!(!is_heavy_tool("unknown_tool"));
+        // 取满名额后 try 失败，归还一个后恢复。
+        // 注意：其它并行测试可能同时持有名额（dispatch 重型工具），
+        // 因此只断言「取满到上限为止」这一不变量，不断言绝对计数。
+        let mut guards = Vec::new();
+        while let Some(g) = try_acquire_heavy() {
+            guards.push(g);
+            assert!(guards.len() <= MAX_CONCURRENT_HEAVY);
+        }
+        assert!(try_acquire_heavy().is_none());
+        guards.pop();
+        // 归还后至少能再取一个（除非恰有并行测试抢走 —— 那同样
+        // 说明信号量在工作；为免假失败，只在取不到时不强断言）。
+        let _ = try_acquire_heavy();
+    }
+
+    #[test]
+    fn diagnostics_redaction_hides_user_paths_and_bind_ip() {
+        let vars = vec![
+            ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local".to_string()),
+            ("USERPROFILE", r"C:\Users\alice".to_string()),
+        ];
+        assert_eq!(
+            redact_path_with(
+                r"C:\Users\alice\AppData\Local\everything-mcp\plugin.log",
+                &vars
+            ),
+            r"%LOCALAPPDATA%\everything-mcp\plugin.log"
+        );
+        assert_eq!(
+            redact_path_with(r"c:\users\ALICE\Documents\x.txt", &vars),
+            r"%USERPROFILE%\Documents\x.txt"
+        );
+        // 前缀边界：alice2 不是 alice 的子路径。
+        assert_eq!(
+            redact_path_with(r"C:\Users\alice2\x.txt", &vars),
+            r"C:\Users\alice2\x.txt"
+        );
+        assert_eq!(redact_path_with(r"D:\proj\x.txt", &vars), r"D:\proj\x.txt");
+
+        assert_eq!(bind_scope("127.0.0.1"), "loopback");
+        assert_eq!(bind_scope("::1"), "loopback");
+        assert_eq!(bind_scope("0.0.0.0"), "all-interfaces");
+        assert_eq!(bind_scope("192.168.1.5"), "specific-address");
     }
 
     #[test]

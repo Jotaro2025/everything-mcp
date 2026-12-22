@@ -13,6 +13,10 @@
 //!   - `mcp_global_search` ：全局搜索档位 —— 0 拒绝（默认）/ 1 审核 / 2 允许，
 //!     见 [`GlobalSearchMode`]。设置页用三个互斥复选框呈现（SDK 没有单选框
 //!     工厂，点选即自动取消另外两个，行为等同单选组）。
+//!   - `mcp_auth_token`    ：可选 Bearer 鉴权令牌（默认空 = 不鉴权）。
+//!     INI 与内存中只存 SHA-256 哈希形式（`sha256:<hex>`，见
+//!     `plugin::sha256`）；旧版明文读入时自动迁移，设置页输入框
+//!     永不回显已有令牌（空白 = 保持不变，输入 `-` = 清除）。
 //!
 //! 生命周期（全部消息都在 Everything 主线程上到达）：
 //!   PM_START              options::init —— 读设置并按需启动/保持关闭
@@ -76,6 +80,8 @@ const ID_GLOBAL_ALLOW: i32 = 10;
 const ID_CONTENT_INDEXING: i32 = 11;
 const ID_CONTENT_NOTE: i32 = 12;
 const ID_CONTENT_FORMATS: i32 = 13;
+const ID_TOKEN_STATIC: i32 = 14;
+const ID_TOKEN_EDIT: i32 = 15;
 
 pub(crate) const WM_COMMAND: u32 = 0x0111;
 const EN_CHANGE: u32 = 0x0300;
@@ -96,8 +102,9 @@ const DLG_SEPARATOR: i32 = 6;
 
 /// 选项页最小尺寸（逻辑像素）—— PM_GET_OPTIONS_PAGE_MINMAX 报告给主程序。
 const PAGE_MIN_WIDE: i32 = 200;
-// 底部多出「内容索引」复选框 + 说明行 + 两行格式列表，最小高度相应加 65。
-const PAGE_MIN_HIGH: i32 = 220;
+// 底部多出「内容索引」复选框 + 说明行 + 两行格式列表，最小高度相应加 65；
+// 鉴权令牌输入行再加一个编辑框行高（21 + 6 间距）。
+const PAGE_MIN_HIGH: i32 = 247;
 
 /// Everything 选项对话框里 Apply 按钮的固定 ID（http_server.c 的
 /// http_server_enable_options_apply 用的同一个值）。
@@ -174,7 +181,8 @@ struct OptionsState {
     port: u16,
     /// 全局搜索档位（search_everywhere 的策略）。
     global_search: GlobalSearchMode,
-    /// 可选的 HTTP Bearer 鉴权令牌（空串表示不校验）。
+    /// 可选的 HTTP Bearer 鉴权令牌的**哈希存储形式**
+    /// （`sha256:<hex>`，空串表示不校验）。明文不进状态、不落盘。
     auth_token: String,
     /// 当前实际在监听的 (bind, port)；None 表示未监听。
     /// 用于判断 Apply 时是否需要重启服务。
@@ -215,14 +223,24 @@ pub fn settings_snapshot() -> (bool, String, u16) {
     (st.enabled, st.bind.clone(), st.port)
 }
 
-/// 当前可选的 Bearer 鉴权令牌；空串表示未启用鉴权。
+/// 当前 Bearer 鉴权令牌的哈希存储形式（`sha256:<hex>`）；
+/// 空串表示未启用鉴权。校验走 `plugin::sha256::verify_token`，
+/// 不要拿它和明文直接比较。
 pub fn auth_token() -> String {
     state().auth_token.clone()
 }
 
+/// 是否启用了 Bearer 鉴权（server_diagnostics 用，不泄漏令牌本身）。
+pub fn auth_enabled() -> bool {
+    !state().auth_token.is_empty()
+}
+
 /// 设置 Bearer 鉴权令牌（供测试与运行时更新使用）。
+///
+/// 入参可以是明文（当场哈希）或已哈希的存储形式；空串清除令牌
+/// （回到不鉴权的默认行为）。
 pub fn set_auth_token(token: &str) {
-    state().auth_token = token.trim().to_string();
+    state().auth_token = crate::plugin::sha256::normalize_stored(token).unwrap_or_default();
 }
 
 // ============================================================
@@ -243,7 +261,10 @@ pub fn init(
         st.bind = bind;
         st.port = port;
         st.global_search = global_search;
-        st.auth_token = auth_token.trim().to_string();
+        // host / ini_settings 读到的可能是旧版明文 —— 入状态前
+        // 统一规范化为哈希形式，下一次 PM_SAVE_SETTINGS 写回即
+        // 完成落盘迁移（见 plugin::sha256 文档）。
+        st.auth_token = crate::plugin::sha256::normalize_stored(&auth_token).unwrap_or_default();
     }
     apply();
 }
@@ -258,7 +279,9 @@ pub fn mark_stopped() {
 /// MCP 设置页（`user_data=null`）+ Statistics 只读页（`user_data=STATS_PAGE_MARKER`）。
 /// 多页注册 SDK 未验证过，这里直接做，实机验证；不行退到「MCP 页底部加统计区块」。
 pub fn add_page(data: *mut c_void) -> *mut c_void {
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return core::ptr::null_mut();
+    };
     let add = match host.ui_options_add_plugin_page {
         Some(f) => f,
         None => {
@@ -285,7 +308,9 @@ pub fn load_page(data: *mut c_void) -> *mut c_void {
     if stats_page::is_stats_page(page.user_data) {
         return stats_page::load_stats_page(page);
     }
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return core::ptr::null_mut();
+    };
 
     // 控件工厂函数任一缺失就放弃建页。正常不会发生 —— 能注册页面
     // 说明主程序这一代选项页 API 完整。
@@ -315,13 +340,14 @@ pub fn load_page(data: *mut c_void) -> *mut c_void {
     let tooltip_hwnd = page.tooltip_hwnd;
     let labels = labels();
 
-    let (enabled, port, bind, global_search) = {
+    let (enabled, port, bind, global_search, token_set) = {
         let st = state();
         (
             st.enabled as i32,
             st.port as i64,
             cstr_bytes(&st.bind),
             st.global_search,
+            !st.auth_token.is_empty(),
         )
     };
     // 内容索引是 Everything 的核心设置（不在 Plugins.ini），从 Everything.ini
@@ -375,6 +401,29 @@ pub fn load_page(data: *mut c_void) -> *mut c_void {
             page_hwnd,
             ID_PORT_EDIT,
             cstr_bytes(labels.port_help).as_ptr(),
+        );
+
+        // 鉴权令牌：输入框永远空白打开 —— 已有令牌只以哈希形式
+        // 存在，无明文可回显（也不该回显）。空白保存 = 保持不变，
+        // 输入新令牌 = 替换，输入单独的 "-" = 清除。标签注明
+        // 当前是否已设置，免得用户以为空白就是没设。
+        create_static(
+            page_hwnd,
+            ID_TOKEN_STATIC,
+            SS_LEFTNOWORDWRAP | WS_GROUP,
+            cstr_bytes(if token_set {
+                labels.token_set
+            } else {
+                labels.token
+            })
+            .as_ptr(),
+        );
+        create_edit(page_hwnd, ID_TOKEN_EDIT, WS_GROUP, cstr_bytes("").as_ptr());
+        add_tooltip(
+            tooltip_hwnd,
+            page_hwnd,
+            ID_TOKEN_EDIT,
+            cstr_bytes(labels.token_help).as_ptr(),
         );
 
         // 全局搜索档位：拒绝 / 审核 / 允许 三选一。
@@ -506,6 +555,17 @@ pub fn save_page(data: *mut c_void) -> *mut c_void {
         // 空地址按「仅本机」处理，避免误暴露到所有网卡。
         bind = DEFAULT_BIND.to_string();
     }
+    // 鉴权令牌输入框语义：空白 = 保持现有令牌不变（输入框从不
+    // 回显，空白不代表「没设」）；单独的 "-" = 清除（回到不鉴权）；
+    // 其它 = 新明文令牌，当场哈希后入状态。令牌变更即时生效，
+    // 不需要重启监听（auth 校验每次请求读状态）。
+    let token_input = get_dlg_text(page_hwnd, ID_TOKEN_EDIT);
+    let token_input = token_input.trim();
+    let new_token: Option<String> = match token_input {
+        "" => None,
+        "-" => Some(String::new()),
+        plain => Some(crate::plugin::sha256::hash_token(plain)),
+    };
 
     // 内容索引与 MCP 服务无关，独立应用（先于端口校验，端口写错也不该
     // 拦下这个开关）。只在值真的变化时才写 ini / 调 -add-config。
@@ -547,6 +607,9 @@ pub fn save_page(data: *mut c_void) -> *mut c_void {
             st.bind = bind;
             st.port = port as u16;
             st.global_search = global_search;
+            if let Some(token) = new_token {
+                st.auth_token = token;
+            }
         }
         apply()
     };
@@ -596,6 +659,8 @@ pub fn size_page(data: *mut c_void) -> *mut c_void {
     // 标签列宽 = 最宽标签 + 6 像素间隔。
     let mut static_wide = expand_min_wide(page_hwnd, labels.bind, 0);
     static_wide = expand_min_wide(page_hwnd, labels.port, static_wide);
+    // token 标签有「已设置」长版，按长版量宽免得切换时截断。
+    static_wide = expand_min_wide(page_hwnd, labels.token_set, static_wide);
     if static_wide == 0 {
         static_wide = FALLBACK_STATIC_WIDE;
     }
@@ -636,6 +701,25 @@ pub fn size_page(data: *mut c_void) -> *mut c_void {
         x + static_wide,
         y,
         75,
+        DLG_EDIT_HIGH,
+    );
+    y += DLG_EDIT_HIGH + DLG_SEPARATOR;
+
+    // 鉴权令牌行：标签 + 全宽输入框。
+    set_rect(
+        page_hwnd,
+        ID_TOKEN_STATIC,
+        x,
+        y + 3,
+        static_wide,
+        DLG_STATIC_HIGH,
+    );
+    set_rect(
+        page_hwnd,
+        ID_TOKEN_EDIT,
+        x + static_wide,
+        y,
+        wide - static_wide,
         DLG_EDIT_HIGH,
     );
     y += DLG_EDIT_HIGH + DLG_SEPARATOR;
@@ -735,7 +819,7 @@ pub fn page_proc(data: *mut c_void) -> *mut c_void {
             unsafe { set_global_mode(page_hwnd, id) };
             enable_apply(p.options_hwnd);
         }
-        ID_BIND_EDIT | ID_PORT_EDIT if notify == EN_CHANGE => {
+        ID_BIND_EDIT | ID_PORT_EDIT | ID_TOKEN_EDIT if notify == EN_CHANGE => {
             enable_apply(p.options_hwnd);
         }
         _ => {}
@@ -756,7 +840,9 @@ pub fn save_settings(data: *mut c_void) -> *mut c_void {
     if data.is_null() {
         return core::ptr::null_mut();
     }
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return core::ptr::null_mut();
+    };
     let st = state();
 
     match host.set_setting_int {
@@ -770,16 +856,19 @@ pub fn save_settings(data: *mut c_void) -> *mut c_void {
     if let Some(f) = host.set_setting_string {
         let bind = cstr_bytes(&st.bind);
         unsafe { f(data, KEY_BIND.as_ptr(), bind.as_ptr()) };
+        // 写回的是哈希存储形式 —— 旧版明文在此完成落盘迁移，
+        // Plugins.ini 里从此只有 sha256:<hex>。
         let token = cstr_bytes(&st.auth_token);
         unsafe { f(data, KEY_AUTH_TOKEN.as_ptr(), token.as_ptr()) };
     }
 
     diag::write(&format!(
-        "PM_SAVE_SETTINGS: enabled={} bind={} port={} global_search={}",
+        "PM_SAVE_SETTINGS: enabled={} bind={} port={} global_search={} auth_enabled={}",
         st.enabled as i32,
         st.bind,
         st.port,
-        st.global_search.as_str()
+        st.global_search.as_str(),
+        !st.auth_token.is_empty()
     ));
     abi_ok()
 }
@@ -1134,12 +1223,14 @@ unsafe fn set_global_mode(page_hwnd: HWND, id: i32) {
 /// `page_hwnd` 必须是有效的页面窗口句柄，且控件已创建。
 unsafe fn update_page(page_hwnd: HWND) {
     let enable = unsafe { is_checked(page_hwnd, ID_ENABLED) } as i32;
-    if let Some(f) = Host::get().os_enable_or_disable_dlg_item {
+    if let Some(f) = Host::get().and_then(|h| h.os_enable_or_disable_dlg_item) {
         unsafe {
             f(page_hwnd, ID_BIND_STATIC, enable);
             f(page_hwnd, ID_BIND_EDIT, enable);
             f(page_hwnd, ID_PORT_STATIC, enable);
             f(page_hwnd, ID_PORT_EDIT, enable);
+            f(page_hwnd, ID_TOKEN_STATIC, enable);
+            f(page_hwnd, ID_TOKEN_EDIT, enable);
             f(page_hwnd, ID_GLOBAL_STATIC, enable);
             f(page_hwnd, ID_GLOBAL_DENY, enable);
             f(page_hwnd, ID_GLOBAL_REVIEW, enable);
@@ -1155,7 +1246,7 @@ fn restore_defaults(page_hwnd: HWND) {
         SetDlgItemInt(page_hwnd, ID_PORT_EDIT, DEFAULT_PORT as u32, 0);
         set_global_mode(page_hwnd, ID_GLOBAL_DENY);
     }
-    if let Some(f) = Host::get().os_set_dlg_text {
+    if let Some(f) = Host::get().and_then(|h| h.os_set_dlg_text) {
         let bind = cstr_bytes(DEFAULT_BIND);
         unsafe { f(page_hwnd, ID_BIND_EDIT, bind.as_ptr()) };
     }
@@ -1163,14 +1254,16 @@ fn restore_defaults(page_hwnd: HWND) {
 
 /// 通知选项对话框「有未应用的更改」—— 重新启用 Apply 按钮。
 fn enable_apply(options_hwnd: HWND) {
-    if let Some(f) = Host::get().os_enable_or_disable_dlg_item {
+    if let Some(f) = Host::get().and_then(|h| h.os_enable_or_disable_dlg_item) {
         unsafe { f(options_hwnd, OPTIONS_APPLY_BUTTON_ID, 1) };
     }
 }
 
 /// 读编辑框文本（host 的 os_get_dlg_text + utf8_buf）。失败返回空串。
 fn get_dlg_text(page_hwnd: HWND, id: i32) -> String {
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return String::new();
+    };
     let get = match host.os_get_dlg_text {
         Some(f) => f,
         None => return String::new(),
@@ -1200,12 +1293,12 @@ pub(crate) fn client_size_logical(page_hwnd: HWND) -> (i32, i32) {
     unsafe { GetClientRect(page_hwnd, &mut rect) };
     let host = Host::get();
     let logical_wide = host
-        .os_get_logical_wide
+        .and_then(|h| h.os_get_logical_wide)
         .map(|f| unsafe { f() })
         .unwrap_or(96)
         .max(1);
     let logical_high = host
-        .os_get_logical_high
+        .and_then(|h| h.os_get_logical_high)
         .map(|f| unsafe { f() })
         .unwrap_or(96)
         .max(1);
@@ -1217,7 +1310,9 @@ pub(crate) fn client_size_logical(page_hwnd: HWND) -> (i32, i32) {
 
 /// 测量文本在页面上占用的逻辑宽度，不小于当前值。
 pub(crate) fn expand_min_wide(page_hwnd: HWND, text: &str, current_wide: i32) -> i32 {
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return current_wide;
+    };
     match host.os_expand_dialog_text_logical_wide_no_prefix {
         Some(f) => {
             let t = cstr_bytes(text);
@@ -1234,7 +1329,7 @@ pub(crate) fn expand_min_wide(page_hwnd: HWND, text: &str, current_wide: i32) ->
 
 /// 设置控件矩形（host 封装，DPI 感知）。
 pub(crate) fn set_rect(page_hwnd: HWND, id: i32, x: i32, y: i32, wide: i32, high: i32) {
-    if let Some(f) = Host::get().os_set_dlg_rect {
+    if let Some(f) = Host::get().and_then(|h| h.os_set_dlg_rect) {
         unsafe { f(page_hwnd, id, x, y, wide, high) };
     }
 }
@@ -1254,6 +1349,9 @@ pub(crate) struct Labels {
     bind_help: &'static str,
     port: &'static str,
     port_help: &'static str,
+    token: &'static str,
+    token_set: &'static str,
+    token_help: &'static str,
     global_label: &'static str,
     global_deny: &'static str,
     global_deny_help: &'static str,
@@ -1294,6 +1392,9 @@ const LABELS_EN: Labels = Labels {
     bind_help: "IP address to listen on. 127.0.0.1 = this computer only (recommended). 0.0.0.0 = all network interfaces (allow other devices on your network).",
     port: "Port:",
     port_help: "TCP port for the MCP HTTP endpoint. MCP clients connect to http://<address>:<port>/.",
+    token: "Auth token:",
+    token_set: "Auth token (set):",
+    token_help: "Optional Bearer token: clients must send 'Authorization: Bearer <token>'. Empty = no authentication (default). Only a SHA-256 hash is stored, so the field always opens blank — leave it blank to keep the current token, type a new token to replace it, or type '-' alone to remove it.",
     global_label: "Global search:",
     global_deny: "Deny",
     global_deny_help: "Disable the search_everywhere tool. Calls return GLOBAL_SEARCH_DISABLED. All other tools stay folder-scoped. (Default)",
@@ -1333,6 +1434,9 @@ const LABELS_ZH: Labels = Labels {
     bind_help: "监听的 IP 地址。127.0.0.1 表示仅本机访问（推荐）；0.0.0.0 表示监听所有网卡（允许局域网内其他设备访问）。",
     port: "端口：",
     port_help: "MCP HTTP 服务监听的 TCP 端口。MCP 客户端通过 http://<地址>:<端口>/ 连接。",
+    token: "鉴权令牌：",
+    token_set: "鉴权令牌（已设置）：",
+    token_help: "可选的 Bearer 鉴权令牌：客户端须发送 'Authorization: Bearer <令牌>'。留空表示不鉴权（默认）。只保存 SHA-256 哈希，因此输入框打开时总是空白——保持空白为不修改现有令牌，输入新令牌为替换，只输入 '-' 为清除。",
     global_label: "全局搜索：",
     global_deny: "拒绝",
     global_deny_help: "禁用 search_everywhere 工具，调用一律返回 GLOBAL_SEARCH_DISABLED；其余工具仍限定在文件夹内搜索。（默认）",
@@ -1388,7 +1492,9 @@ pub(crate) fn labels() -> &'static Labels {
 /// 探测主程序界面语言是否为中文：取主程序自己的本地化字符串
 /// （101 = "Name"，4 = "OK"），含中文文案即认定中文界面。
 fn probe_chinese_ui() -> bool {
-    let host = Host::get();
+    let Some(host) = Host::get() else {
+        return false;
+    };
     let get = match host.localization_get_string {
         Some(f) => f,
         None => return false,

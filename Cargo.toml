@@ -2,6 +2,8 @@
 name = "everything_mcp"
 version = "1.6.0"
 edition = "2021"
+# MSRV：代码用了 slice::as_chunks（1.88 稳定）等较新 API。
+rust-version = "1.88"
 authors = ["JOJO"]
 description = "Everything 1.5 in-process plugin exposing file search as an MCP server for LLMs"
 license = "MIT"
@@ -32,12 +34,11 @@ regex = "1"
 # 只启用我们真正用到的功能：线程同步、FILETIME/SYSTEMTIME 与本地时区换算，
 # 以及 read_file 的 ANSI/GBK 正文解码（MultiByteToWideChar）。
 [dependencies.windows-sys]
-version = "0.59"
+version = "0.101"
 features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Networking_WinSock",
-    "Win32_Storage",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
     "Win32_System_LibraryLoader",
@@ -45,7 +46,6 @@ features = [
     "Win32_Security",
     "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_Graphics_Gdi",
 ]
 
 # ====== Lint 门禁 ======
@@ -60,8 +60,12 @@ pedantic = "allow"
 opt-level = 3
 lto = true
 codegen-units = 1
+# panic=abort 保留：本插件是宿主进程内的 DLL，unwind 穿过宿主的
+# C 栈帧是 UB，abort 至少是确定性终止。代价是 catch_unwind 无效，
+# 因此代码里必须消除可达 panic 点（Host::get 返回 Option、extern
+# 回调不 expect/unwrap），而不是靠捕获兜底。
 panic = "abort"
 strip = true
 
-[profile.dev]
-panic = "abort"
+# dev 不设 panic=abort：单元测试需要 unwind（测试框架靠它隔离单个
+# 测试失败，join() 的 Err 路径也要能测）。release 行为不受影响。

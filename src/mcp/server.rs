@@ -17,7 +17,9 @@
 //!   - 声明 legacy 版本或什么都没带 → legacy 语义：initialize 握手、
 //!     请求错误返回 200 + JSON-RPC 错误体；通知统一返回 202 空体。
 //!
-//! 安全：校验 Origin 头防 DNS rebinding（非 localhost 来源 403）。
+//! 安全：校验 Origin 与 Host 头防 DNS rebinding（非本机来源 403；
+//! Host 白名单含请求实际到达的本地地址，bind 0.0.0.0 时局域网
+//! 客户端用本机 LAN IP 访问不受影响）。
 //!
 //! 关闭机制：使用 `shutdown` AtomicBool 与一个 `Mutex<Option<JoinHandle>>`
 //! 保存监听线程句柄，PM_STOP 时调用 `stop()` 标记关闭、join 线程。
@@ -481,6 +483,14 @@ fn handle_connection(
         // 防线顺序（2026-10 审计修复）：方法 / 路径 / Origin 的校验必须发生在
         // 读取 body 之前 —— 否则不可信来源可以先用超大 body 耗尽资源，再等
         // 校验被拒，防线形同虚设。读 body 需要的信息只有 Content-Length。
+        // Host 校验排在最前：DNS rebinding 的请求 Host 是攻击者域名，
+        // 连预检都不该应答。local_addr 是请求实际到达的本地地址 ——
+        // bind 0.0.0.0 时局域网客户端用本机 LAN IP 访问，Host 正是
+        // 这个 IP，必须放行（见 host_error 的推理）。
+        if let Some(body) = host_error(req_head.host.as_deref(), stream.local_addr().ok()) {
+            let _ = stream.write_all(forbidden(&body).as_bytes());
+            return Ok(());
+        }
         if req_head.method == "OPTIONS" {
             // 浏览器对带 JSON 的 POST 必发预检。按 Origin 白名单应答：
             // 放行的来源回 204 + 精确回显，其余 403 —— 预检结果与实际
@@ -561,6 +571,8 @@ pub struct RequestHead {
     pub protocol_version: Option<String>,
     /// Origin 请求头（浏览器客户端带；用于防 DNS rebinding）。
     pub origin: Option<String>,
+    /// Host 请求头（用于防 DNS rebinding，见 [`host_error`]）。
+    pub host: Option<String>,
     /// Authorization 请求头（可选 Bearer 鉴权）。
     pub authorization: Option<String>,
     /// Mcp-Method 镜像头（modern 客户端必带，值应等于请求体的 method）。
@@ -922,6 +934,7 @@ pub fn parse_header(header: &str) -> Option<RequestHead> {
             }
             "mcp-protocol-version" => &mut head.protocol_version,
             "origin" => &mut head.origin,
+            "host" => &mut head.host,
             "authorization" => &mut head.authorization,
             "mcp-method" => &mut head.mcp_method,
             "mcp-name" => &mut head.mcp_name,
@@ -1264,6 +1277,135 @@ fn origin_allowed(origin: &str) -> bool {
 }
 
 // ====================================================================
+// Host 校验（防 DNS rebinding，与 Origin 校验互补）
+// ====================================================================
+
+/// 本机主机名（`COMPUTERNAME`），读一次缓存。局域网客户端常用
+/// `http://<主机名>:8285/` 访问 bind 0.0.0.0 的服务，Host 就是
+/// 这个单标签名字；攻击者的 rebinding 域名是带点的公网域名，
+/// 与它相等需要攻击者能控制受害者解析器里的单标签名字 ——
+/// 那已经是内网 DNS 劫持，不在本防线的威胁模型内。
+fn local_hostname() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.contains('.'))
+    })
+    .as_deref()
+}
+
+/// 校验 Host 请求头。返回 `Some(错误响应体)` 表示应拒绝（403）。
+///
+/// 白名单（任一命中放行）：
+///   - `localhost`（含尾点 `localhost.`）；
+///   - 回环 IP 字面量（127.0.0.0/8、`::1`、IPv4-mapped 回环）；
+///   - 本机主机名（`COMPUTERNAME`，含 `.local` 后缀形态）；
+///   - **请求实际到达的本地地址** `local` 的 IP —— 这是局域网
+///     场景的关键：用户把 bind 改成 0.0.0.0 后，LAN 客户端用
+///     本机 LAN IP（如 192.168.1.5）连接，Host 头正是这个 IP，
+///     它等于连接的 local_addr。只认 localhost/127.0.0.1 的
+///     白名单会把这种合法访问误杀；而 rebinding 攻击的 Host 是
+///     攻击者域名，永远不等于 local_addr 的 IP 字面量。
+///
+/// 端口部分只验形状（合法 u16），不要求等于监听端口：端口转发/
+/// 反向代理场景下 Host 端口可以不同，而防线认的是主机名部分。
+///
+/// 缺失 Host 放行：浏览器发出的请求必带 Host（rebinding 攻击
+/// 无法省略），缺失只可能来自非浏览器客户端（HTTP/1.0、极简
+/// MCP 客户端）；本机非浏览器进程本来就能直连回环，拦它没有
+/// 安全收益，只会误伤兼容性。空 Host 与畸形 Host 一律拒绝。
+pub fn host_error(host: Option<&str>, local: Option<SocketAddr>) -> Option<String> {
+    let host = host?;
+    if host_allowed(host, local) {
+        return None;
+    }
+    let resp = protocol::error_response(&None, protocol::INVALID_REQUEST, "host not allowed");
+    Some(encode(&resp))
+}
+
+fn host_allowed(host: &str, local: Option<SocketAddr>) -> bool {
+    let h = host.trim();
+    // Host 只应是 authority：出现路径/userinfo/空白即畸形，拒绝。
+    if h.is_empty() || h.contains(['/', '@', '?', '#']) || h.chars().any(char::is_whitespace) {
+        return false;
+    }
+    // 拆主机与端口。IPv6 字面量必须带方括号：[::1]:8285。
+    let (name, port) = if let Some(rest) = h.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inside, tail)) => {
+                if tail.is_empty() {
+                    (inside, None)
+                } else if let Some(p) = tail.strip_prefix(':') {
+                    (inside, Some(p))
+                } else {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    } else {
+        match h.split_once(':') {
+            Some((name, p)) => {
+                // 无括号却有多个冒号 = 裸 IPv6，畸形。
+                if p.contains(':') {
+                    return false;
+                }
+                (name, Some(p))
+            }
+            None => (h, None),
+        }
+    };
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    if name.is_empty() {
+        return false;
+    }
+    // IP 字面量：回环、或等于请求实际到达的本地地址。
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        if ip.is_loopback() {
+            return true;
+        }
+        // IPv4-mapped 回环（::ffff:127.0.0.1）的 is_loopback 为假。
+        if let IpAddr::V6(v6) = ip {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                if v4.is_loopback() {
+                    return true;
+                }
+            }
+        }
+        return local.is_some_and(|addr| addr.ip() == ip);
+    }
+    // 名字：localhost / 本机主机名（可带尾点或 .local 后缀）。
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Some(hostname) = local_hostname() {
+        if name.eq_ignore_ascii_case(hostname) {
+            return true;
+        }
+        // .local 后缀形态（mDNS）。切片必须走 get() —— Host 里
+        // 混入多字节字符时按字节切可能落在字符中间，panic=abort
+        // 下会直接带走宿主进程。
+        if name.len() > 6 {
+            if let (Some(base), Some(suffix)) =
+                (name.get(..name.len() - 6), name.get(name.len() - 6..))
+            {
+                if suffix.eq_ignore_ascii_case(".local") && base.eq_ignore_ascii_case(hostname) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// ====================================================================
 // Mcp-Name 镜像头解码（base64 sentinel）
 // ====================================================================
 
@@ -1410,21 +1552,16 @@ pub fn unauthorized(body: &str) -> String {
     s
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let ba = *a.get(i).unwrap_or(&0);
-        let bb = *b.get(i).unwrap_or(&0);
-        diff |= (ba ^ bb) as usize;
-    }
-    diff == 0
-}
-
 /// 校验可选的 Bearer 鉴权令牌。返回 `Some(错误响应体)` 表示应拒绝（401）。
+///
+/// 存储的期望值是 SHA-256 哈希形式（`sha256:<hex>`）：把客户端
+/// 发来的明文先哈希，再与期望摘要做定长常数时间比较。旧实现按
+/// 明文逐字节比且循环次数随长度变化，泄漏期望令牌的长度；
+/// 现在比较恒为 32 字节，哈希耗时只取决于攻击者自己发来的长度。
+/// 未设置令牌（空串）时不校验 —— 默认行为不变，不强制鉴权。
 pub fn auth_error(authorization: Option<&str>) -> Option<String> {
-    let expected = crate::options::auth_token();
-    if expected.is_empty() {
+    let stored = crate::options::auth_token();
+    if stored.is_empty() {
         return None;
     }
     let provided = authorization
@@ -1438,7 +1575,7 @@ pub fn auth_error(authorization: Option<&str>) -> Option<String> {
             }
         })
         .unwrap_or("");
-    if ct_eq(provided.as_bytes(), expected.as_bytes()) {
+    if crate::plugin::sha256::verify_token(provided, &stored) {
         return None;
     }
     let resp = protocol::error_response(&None, protocol::INVALID_REQUEST, "unauthorized");
@@ -1456,4 +1593,106 @@ pub fn bad_request(reason: &str) -> String {
 
 pub fn not_allowed() -> String {
     "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(s: &str) -> Option<SocketAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn host_whitelist_allows_local_forms() {
+        let loopback = addr("127.0.0.1:8285");
+        for host in [
+            "localhost",
+            "localhost:8285",
+            "LOCALHOST:8285",
+            "localhost.:8285",
+            "127.0.0.1",
+            "127.0.0.1:8285",
+            "127.0.0.2:8285",
+            "[::1]",
+            "[::1]:8285",
+            "[::ffff:127.0.0.1]:8285",
+        ] {
+            assert!(host_error(Some(host), loopback).is_none(), "{host} 应放行");
+        }
+        // 缺失 Host（非浏览器客户端）放行，见 host_error 文档。
+        assert!(host_error(None, loopback).is_none());
+    }
+
+    #[test]
+    fn host_whitelist_allows_lan_ip_of_arrival_interface() {
+        // bind 0.0.0.0 + 局域网客户端用本机 LAN IP 访问：
+        // Host 等于连接的 local_addr，必须放行。
+        let lan = addr("192.168.1.5:8285");
+        assert!(host_error(Some("192.168.1.5:8285"), lan).is_none());
+        assert!(host_error(Some("192.168.1.5"), lan).is_none());
+        // 端口转发场景 Host 端口不同也放行（认主机名不认端口）。
+        assert!(host_error(Some("192.168.1.5:9000"), lan).is_none());
+        // 但别的 LAN IP（不是本机地址）不放行。
+        assert!(host_error(Some("192.168.1.6:8285"), lan).is_some());
+        // 同一个 LAN IP 在回环监听下不放行（请求不可能从那里到达，
+        // 出现即伪造/rebinding）。
+        assert!(host_error(Some("192.168.1.5:8285"), addr("127.0.0.1:8285")).is_some());
+    }
+
+    #[test]
+    fn host_whitelist_rejects_rebinding_and_malformed() {
+        let loopback = addr("127.0.0.1:8285");
+        for host in [
+            "evil.example.com",
+            "evil.example.com:8285",
+            "localhost.evil.example.com",
+            "notlocalhost",
+            "",
+            "   ",
+            "localhost:99999",
+            "localhost:abc",
+            "localhost:",
+            ":8285",
+            "user@localhost",
+            "localhost/path",
+            "::1",
+            "[::1",
+            "[::1]junk",
+            "127.0.0.1:8285:1",
+            // 多字节字符不能让切片 panic。
+            "主机名.example",
+            "例.local",
+        ] {
+            assert!(
+                host_error(Some(host), loopback).is_some(),
+                "{host:?} 应拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_compares_against_stored_hash() {
+        // 全局状态：本测试独占 auth_token 的读写，结束时清除。
+        crate::options::set_auth_token("secret-token-123");
+        // 状态里只存哈希形式。
+        let stored = crate::options::auth_token();
+        assert!(stored.starts_with("sha256:"), "{stored}");
+        assert!(!stored.contains("secret"));
+        assert!(crate::options::auth_enabled());
+
+        assert!(auth_error(Some("Bearer secret-token-123")).is_none());
+        assert!(auth_error(Some("bearer secret-token-123")).is_none());
+        assert!(auth_error(Some("Bearer wrong")).is_some());
+        assert!(auth_error(Some("Bearer")).is_some());
+        assert!(auth_error(Some("Basic secret-token-123")).is_some());
+        assert!(auth_error(None).is_some());
+        // 把哈希形式本身当令牌发来不通过（防哈希泄漏后直接重放）。
+        assert!(auth_error(Some(&format!("Bearer {stored}"))).is_some());
+
+        // 清除后回到不鉴权默认。
+        crate::options::set_auth_token("");
+        assert!(!crate::options::auth_enabled());
+        assert!(auth_error(None).is_none());
+    }
 }
