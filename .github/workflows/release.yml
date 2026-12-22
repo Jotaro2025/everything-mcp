@@ -7,8 +7,12 @@ on:
   push:
     tags: ["v*"]
 
+# 最小权限：contents: write 发 Release；id-token + attestations 供
+# actions/attest-build-provenance 生成构建溯源证明。除此之外不给任何写权限。
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,13 +22,15 @@ jobs:
     name: Build installers & publish release
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -48,6 +54,25 @@ jobs:
           }
           "tag $env:GITHUB_REF_NAME matches version $cargoVersion"
 
+      # RELEASE_NOTES.md 是 Release 正文：首标题必须写明本次 tag 且不能还挂着
+      # Unreleased —— 否则会把「未发布」说明原样发到正式 Release 上。文件缺失
+      # 同样失败（不再退回自动生成说明掩盖漏写）。
+      - name: Verify RELEASE_NOTES.md heading matches tag
+        shell: pwsh
+        run: |
+          if (-not (Test-Path RELEASE_NOTES.md)) {
+            throw "RELEASE_NOTES.md is missing; write release notes for $env:GITHUB_REF_NAME before tagging"
+          }
+          $heading = Get-Content RELEASE_NOTES.md |
+            Where-Object { $_.Trim() -ne '' } | Select-Object -First 1
+          if ($heading -match 'Unreleased') {
+            throw "RELEASE_NOTES.md heading still says Unreleased: '$heading' — retitle it for $env:GITHUB_REF_NAME before releasing"
+          }
+          if ($heading -notmatch [regex]::Escape($env:GITHUB_REF_NAME)) {
+            throw "RELEASE_NOTES.md heading '$heading' does not contain tag '$env:GITHUB_REF_NAME'"
+          }
+          "release notes heading ok: $heading"
+
       - name: Test
         run: cargo test --locked
 
@@ -55,6 +80,37 @@ jobs:
       - name: Build installers
         shell: pwsh
         run: installer\build-installers.ps1
+
+      # 校验和清单：用户下载后可用 certutil / sha256sum 核对安装包未被篡改。
+      # 格式与 sha256sum 一致（小写 hex + 两个空格 + 文件名），只写文件名不带路径。
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $names = @(
+            "everything-mcp-$version-x64-setup.exe",
+            "everything-mcp-$version-x86-setup.exe"
+          )
+          $lines = foreach ($name in $names) {
+            $path = "installer/dist/$name"
+            if (-not (Test-Path -LiteralPath $path)) { throw "missing release asset: $path" }
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          # LF 换行写出，保证 Linux/macOS 上 sha256sum -c 也能直接校验。
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD 'installer/dist/SHA256SUMS.txt'),
+            ($lines -join "`n") + "`n")
+          Get-Content installer/dist/SHA256SUMS.txt
+
+      # 构建溯源证明：把安装包与校验和清单绑定到本次 workflow 运行，
+      # 用户可用 `gh attestation verify <文件> --repo Jotaro2025/everything-mcp` 核验。
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            installer/dist/*.exe
+            installer/dist/SHA256SUMS.txt
 
       - name: Create GitHub Release
         shell: pwsh
@@ -65,15 +121,12 @@ jobs:
           $version = $tag.Substring(1)
           $assets = @(
             "installer/dist/everything-mcp-$version-x64-setup.exe",
-            "installer/dist/everything-mcp-$version-x86-setup.exe"
+            "installer/dist/everything-mcp-$version-x86-setup.exe",
+            "installer/dist/SHA256SUMS.txt"
           )
           foreach ($asset in $assets) {
             if (-not (Test-Path -LiteralPath $asset)) { throw "missing release asset: $asset" }
           }
-          # 发布说明用仓库根目录的 RELEASE_NOTES.md（中英双语，每次发版随
-          # 版本号一起更新）；文件不存在时退回自动生成的提交列表。
-          if (Test-Path RELEASE_NOTES.md) {
-            gh release create $tag --verify-tag --title $tag --notes-file RELEASE_NOTES.md @assets
-          } else {
-            gh release create $tag --verify-tag --title $tag --generate-notes @assets
-          }
+          # 发布说明用仓库根目录的 RELEASE_NOTES.md（中英双语）；首标题已在
+          # 上面的 Verify 步骤断言含 tag 且不含 Unreleased，文件必然存在。
+          gh release create $tag --verify-tag --title $tag --notes-file RELEASE_NOTES.md @assets

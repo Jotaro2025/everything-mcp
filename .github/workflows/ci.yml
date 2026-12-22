@@ -5,6 +5,11 @@ on:
     branches: [master]
   pull_request:
 
+# 最小权限：默认只读。audit job 因 rustsec/audit-check 要创建 check run，
+# 在 job 级单独加 checks: write（见下），其余 job 不受影响。
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,15 +22,16 @@ jobs:
       matrix:
         target: [x86_64-pc-windows-msvc, i686-pc-windows-msvc]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -90,3 +96,47 @@ jobs:
             }
           }
           "dependency check: system DLLs only"
+
+  audit:
+    name: cargo audit (RustSec advisories)
+    runs-on: ubuntu-latest
+    # audit-check 通过 Checks API 报告结果，需要 checks: write；
+    # issues: write 只在定时运行建 issue 时才需要，本 workflow 不定时触发，故不给。
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Audit dependencies
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ github.token }}
+
+  docs:
+    name: README tool-name consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # 九个工具名（src/mcp/tools.rs 的 dispatch / plugin::stats::TOOL_NAMES）
+      # 必须同时出现在中英文 README 里 —— 新增工具忘了同步文档时在这里拦下，
+      # 而不是等用户对着旧文档找不到工具。带反引号匹配，避免 count/grep
+      # 这类普通英文词在正文里偶然命中就算过。
+      - name: All nine tool names appear in both READMEs
+        shell: bash
+        run: |
+          tools=(
+            search_in_folder list_folder count index_changes read_file
+            grep search_everywhere server_diagnostics folder_summary
+          )
+          fail=0
+          for tool in "${tools[@]}"; do
+            for readme in README.md README.en.md; do
+              if ! grep -Fq "\`$tool\`" "$readme"; then
+                echo "::error file=$readme::tool '$tool' missing from $readme"
+                fail=1
+              fi
+            done
+          done
+          exit $fail
