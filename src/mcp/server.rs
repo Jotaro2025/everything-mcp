@@ -489,6 +489,7 @@ fn handle_connection(
         // 这个 IP，必须放行（见 host_error 的推理）。
         if let Some(body) = host_error(req_head.host.as_deref(), stream.local_addr().ok()) {
             let _ = stream.write_all(forbidden(&body).as_bytes());
+            drain_small_body(&mut stream, &req_head, &buffered);
             return Ok(());
         }
         if req_head.method == "OPTIONS" {
@@ -500,20 +501,24 @@ fn handle_connection(
                 _ => forbidden(r#"{"error":"origin not allowed"}"#),
             };
             let _ = stream.write_all(body.as_bytes());
+            drain_small_body(&mut stream, &req_head, &buffered);
             return Ok(());
         }
         if req_head.method != "POST" || (req_head.path != "/" && req_head.path != "/mcp") {
             let _ =
                 stream.write_all(with_cors(not_allowed(), req_head.origin.as_deref()).as_bytes());
+            drain_small_body(&mut stream, &req_head, &buffered);
             return Ok(());
         }
         if let Some(body) = origin_error(req_head.origin.as_deref()) {
             let _ = stream.write_all(forbidden(&body).as_bytes());
+            drain_small_body(&mut stream, &req_head, &buffered);
             return Ok(());
         }
         if let Some(body) = auth_error(req_head.authorization.as_deref()) {
             let _ = stream
                 .write_all(with_cors(unauthorized(&body), req_head.origin.as_deref()).as_bytes());
+            drain_small_body(&mut stream, &req_head, &buffered);
             return Ok(());
         }
         if req_head.expect_continue
@@ -630,6 +635,31 @@ fn read_bounded(
                 continue
             }
             result => return result,
+        }
+    }
+}
+
+/// 提前拒绝请求（未读 body）后，把已在缓冲区或马上到达的小块 body 丢弃，
+/// 避免 Windows 在 socket 关闭时因未读数据发 RST 冲掉已写出的 401/403。
+///
+/// 只处理非分块且 `Content-Length` 不超过 64 KiB 的请求；更大的请求直接
+/// 关闭，不为了优雅收尾去读攻击者声明的 body。
+fn drain_small_body(stream: &mut TcpStream, head: &RequestHead, buffered: &[u8]) {
+    if head.chunked || head.content_length == 0 {
+        return;
+    }
+    let already = buffered.len().min(head.content_length);
+    let mut remaining = head.content_length - already;
+    if remaining > 64 * 1024 {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut chunk = [0u8; 4096];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => remaining -= n,
         }
     }
 }

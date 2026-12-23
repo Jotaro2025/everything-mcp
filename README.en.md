@@ -386,7 +386,8 @@ Recursively find files/folders under a given folder using Everything search synt
   entry has no such time. Everything does not index creation time by
   default, so `created` is often `null` while `modified` is present).
 - **Sorting**: `sort` is one of `name` (default) / `path` / `size` /
-  `modified` / `created`, and `descending: true` reverses it. "Recently
+  `extension` / `accessed` / `modified` / `created`, and `descending: true`
+  reverses it. "Recently
   changed files" is `"sort": "modified", "descending": true`; "largest
   files" is `"sort": "size", "descending": true`.
 - **Match switches**: `match_case` (case-sensitive), `match_whole_word`
@@ -748,9 +749,9 @@ follow-up work.
 - **Off by default, governed by a three-mode global-search switch**
   (Everything → Options → Plugins → MCP → global search):
   - **Deny** (default): every call returns `GLOBAL_SEARCH_DISABLED` (a hard
-    server-side gate, effective immediately); the other seven tools keep
+    server-side gate, effective immediately); the other eight tools keep
     working (folder-scoped search / list / count / journal / read / grep /
-    diagnostics). The error payload names the fix, so the LLM can relay it to
+    diagnostics / folder_summary). The error payload names the fix, so the LLM can relay it to
     the user.
   - **Review**: calls go through, but the tool is annotated as NOT read-only /
     destructive (`destructiveHint: true`), so the client shows its permission

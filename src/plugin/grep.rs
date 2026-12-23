@@ -15,6 +15,7 @@
 //! `files_scanned` / `bytes_scanned`，让调用方知道是卡在哪一道上。
 
 use regex::{Regex, RegexBuilder};
+use std::sync::Arc;
 
 use super::budget::ScanBudget;
 use super::read;
@@ -73,7 +74,8 @@ impl OutputMode {
 /// 一条命中行。
 #[derive(Debug, PartialEq, Clone)]
 pub struct Hit {
-    pub path: String,
+    /// 同一文件的全部命中共享一份路径，避免每命中一行复制一次完整路径。
+    pub path: Arc<str>,
     /// 1 起的行号。
     pub line: usize,
     /// 命中行正文（超长已按 [`read::MAX_LINE_CHARS`] 裁剪）。
@@ -171,6 +173,7 @@ fn scan_text_budgeted(
     }
     let mut file_hits = 0usize;
     let mut clipped = 0usize;
+    let shared_path: Arc<str> = Arc::from(path);
     if context_lines == 0 {
         for (idx, line) in text.lines().enumerate() {
             if idx % 256 == 0 && !scan.check() {
@@ -196,7 +199,7 @@ fn scan_text_budgeted(
             }
             *budget -= cost;
             out.push(Hit {
-                path: path.to_string(),
+                path: shared_path.clone(),
                 line: idx + 1,
                 text: piece,
                 before: Vec::new(),
@@ -260,7 +263,7 @@ fn scan_text_budgeted(
         }
         *budget -= cost;
         out.push(Hit {
-            path: path.to_string(),
+            path: shared_path.clone(),
             line: idx + 1,
             text: piece,
             before,
@@ -328,10 +331,10 @@ pub fn grep(
     let outcome = search_in_folder(folder, filter, 0, MAX_CANDIDATE_FILES, timeout_ms, options)?;
     let candidates = outcome.total;
     let candidates_truncated = outcome.total > outcome.results.len();
-    let entries: Vec<(String, bool)> = outcome
+    let entries: Vec<(&str, bool)> = outcome
         .results
         .iter()
-        .map(|r| (r.path.clone(), r.is_folder))
+        .map(|r| (r.path.as_str(), r.is_folder))
         .collect();
     Ok(scan_candidates_budgeted(
         &re,
@@ -361,12 +364,13 @@ fn scan_candidates(
     mode: OutputMode,
     head_limit: usize,
 ) -> GrepOutcome {
+    let refs: Vec<(&str, bool)> = entries.iter().map(|(p, f)| (p.as_str(), *f)).collect();
     scan_candidates_budgeted(
         re,
         None,
         candidates,
         candidates_truncated,
-        entries,
+        &refs,
         mode,
         head_limit,
         0,
@@ -377,7 +381,7 @@ fn scan_candidates(
 const PREFETCH_BATCH: usize = 4;
 
 struct PrefetchItem<'a> {
-    path: &'a String,
+    path: &'a str,
     result: Result<Option<String>, read::ReadError>,
     local_bytes: u64,
     local_stop: Option<&'static str>,
@@ -407,14 +411,14 @@ fn scan_candidates_budgeted(
     bytes_re: Option<&regex::bytes::Regex>,
     candidates: usize,
     candidates_truncated: bool,
-    entries: &[(String, bool)],
+    entries: &[(&str, bool)],
     mode: OutputMode,
     head_limit: usize,
     context_lines: usize,
     scan: &mut ScanBudget,
 ) -> GrepOutcome {
     let mut hits: Vec<Hit> = Vec::new();
-    let mut per_file: Vec<(String, usize)> = Vec::new();
+    let mut per_file: Vec<(&str, usize)> = Vec::new();
     let mut files_scanned = 0usize;
     let mut files_skipped = 0usize;
     let mut binary_skipped = 0usize;
@@ -425,10 +429,10 @@ fn scan_candidates_budgeted(
     // 它才是真正防「一次 grep 把上下文炸掉」的闸门。
     let mut budget = read::MAX_WINDOW_BYTES;
 
-    let file_paths: Vec<&String> = entries
+    let file_paths: Vec<&str> = entries
         .iter()
         .filter(|(_, is_folder)| !*is_folder)
-        .map(|(path, _)| path)
+        .map(|(path, _)| *path)
         .collect();
     let mut idx = 0usize;
 
@@ -487,7 +491,7 @@ fn scan_candidates_budgeted(
                             result: Err(read::ReadError {
                                 code: read::ERR_READ_FAILED,
                                 message: "grep prefetch worker panicked".into(),
-                                path: Some(path.clone()),
+                                path: Some(path.to_string()),
                             }),
                             local_bytes: 0,
                             local_stop: None,
@@ -582,7 +586,7 @@ fn scan_candidates_budgeted(
                     }
                     budget -= path.len() + 8;
                 }
-                per_file.push((path.clone(), file_hits));
+                per_file.push((path, file_hits));
             }
             if stopped {
                 truncation_reason = scan.stop_reason.or(Some(if hits.len() >= head_limit {
@@ -619,9 +623,14 @@ fn scan_candidates_budgeted(
     let payload = match mode {
         OutputMode::Content => GrepPayload::Content(hits),
         OutputMode::FilesWithMatches => {
-            GrepPayload::Files(per_file.iter().map(|(p, _)| p.clone()).collect())
+            GrepPayload::Files(per_file.iter().map(|(p, _)| (*p).to_string()).collect())
         }
-        OutputMode::Count => GrepPayload::Counts(per_file),
+        OutputMode::Count => GrepPayload::Counts(
+            per_file
+                .iter()
+                .map(|(p, c)| ((*p).to_string(), *c))
+                .collect(),
+        ),
     };
 
     GrepOutcome {
@@ -652,13 +661,14 @@ mod tests {
         let path = root.join("unknown.dat");
         std::fs::write(&path, vec![0; 8192]).unwrap();
         let entries = vec![(path.to_string_lossy().into_owned(), false); 4];
+        let refs: Vec<(&str, bool)> = entries.iter().map(|(p, f)| (p.as_str(), *f)).collect();
         let mut scan = ScanBudget::new(6000, Duration::from_secs(5));
         let out = scan_candidates_budgeted(
             &re("TODO"),
             None,
             4,
             false,
-            &entries,
+            &refs,
             OutputMode::Content,
             200,
             0,
@@ -726,6 +736,10 @@ mod tests {
         assert_eq!(out[0].text, "beta TARGET");
         assert_eq!(out[1].line, 4);
         assert_eq!(out[1].text, "target again");
+        assert!(
+            Arc::ptr_eq(&out[0].path, &out[1].path),
+            "same-file hits share one path allocation"
+        );
 
         // 默认区分大小写：同一条文本用大小写敏感版只命中一行
         let mut sensitive = Vec::new();

@@ -213,6 +213,45 @@ fn u64_arg(args: &Value, key: &str, default: u64) -> Result<u64, (i32, String)> 
     }
 }
 
+/// 把一条搜索结果转成响应条目；`list_folder` 不带 `path`，其余搜索工具带。
+fn search_entry_json(r: &plugin::search::SearchResult, include_path: bool) -> Value {
+    let mut item = json!({
+        "name": r.name,
+        "kind": if r.is_folder { "folder" } else { "file" },
+        "size": r.size,
+        "modified": r.modified,
+        "created": r.created,
+    });
+    if include_path {
+        item["path"] = json!(r.path);
+    }
+    item
+}
+
+/// 三个搜索类工具共用的 `max_results` 校验（1..=RESULT_WINDOW_MAX）。
+fn window_max_results(args: &Value, default: u64, suffix: &str) -> Result<usize, (i32, String)> {
+    let max_results = u64_arg(args, "max_results", default)?;
+    if max_results == 0 || max_results > RESULT_WINDOW_MAX as u64 {
+        return Err((
+            INVALID_PARAMS,
+            format!(
+                "'max_results' must be between 1 and {}; received {}{}",
+                RESULT_WINDOW_MAX, max_results, suffix
+            ),
+        ));
+    }
+    Ok(max_results as usize)
+}
+
+/// 结果为空时才附带 `folder_warning`（软信号，区分空目录与路径不对）。
+fn attach_folder_warning_if_empty(payload: &mut Value, folder: &str, empty: bool) {
+    if empty {
+        if let Some(w) = folder_warning(folder) {
+            payload["folder_warning"] = json!(w);
+        }
+    }
+}
+
 /// 取带 usize 上界校验的非负整数参数。
 ///
 /// 与 `u64_arg(...)? as usize` 的区别：发布的是 x86/x64 双架构，x86 的
@@ -332,7 +371,7 @@ fn sort_arg(args: &Value) -> Result<plugin::search::SortKey, (i32, String)> {
     plugin::search::SortKey::parse(raw).ok_or((
         INVALID_PARAMS,
         format!(
-            "'sort' must be one of name|path|size|modified|created; received {:?}",
+            "'sort' must be one of name|path|size|extension|accessed|modified|created; received {:?}",
             raw
         ),
     ))
@@ -771,19 +810,12 @@ fn tool_search_in_folder(args: &Value) -> Result<ToolOutput, (i32, String)> {
     // offset 无上界（超大值按空页处理，见 page_window 的钳制）；max_results
     // 走带范围的显式校验。x86 下 usize 是 32 位，必须先校验再收窄。
     let offset = usize_arg(args, "offset", 0, usize::MAX as u64)?;
-    let max_results = u64_arg(args, "max_results", 50)?;
-    // 窗口上限与另外两个搜索工具一致；0 是写错而不是「不限」。
-    if max_results == 0 || max_results > RESULT_WINDOW_MAX as u64 {
-        return Err((
-            INVALID_PARAMS,
-            format!(
-                "'max_results' must be between 1 and {}; received {}. Page through the rest with \
-                 'offset' — but prefer narrowing 'pattern'/'exclude' first, because every page re-runs the search.",
-                RESULT_WINDOW_MAX, max_results
-            ),
-        ));
-    }
-    let max_results = max_results as usize;
+    // 0 是写错而不是「不限」；窗口上限与另外两个搜索工具一致。
+    let max_results = window_max_results(
+        args,
+        50,
+        ". Page through the rest with 'offset' — but prefer narrowing 'pattern'/'exclude' first, because every page re-runs the search.",
+    )?;
     let timeout_ms = timeout_arg(args, 10_000)?;
     let sort = sort_arg(args)?;
     let descending = bool_arg(args, "descending", false)?;
@@ -807,16 +839,7 @@ fn tool_search_in_folder(args: &Value) -> Result<ToolOutput, (i32, String)> {
             let entries: Vec<Value> = outcome
                 .results
                 .iter()
-                .map(|r| {
-                    json!({
-                        "name": r.name,
-                        "path": r.path,
-                        "kind": if r.is_folder { "folder" } else { "file" },
-                        "size": r.size,
-                        "modified": r.modified,
-                        "created": r.created,
-                    })
-                })
+                .map(|r| search_entry_json(r, true))
                 .collect();
             let returned = entries.len();
             let mut payload = json!({
@@ -834,11 +857,7 @@ fn tool_search_in_folder(args: &Value) -> Result<ToolOutput, (i32, String)> {
                 "results": entries,
             });
             // 一条都没搜到时才去探目录 —— 分得清「空目录」与「路径不对」。
-            if outcome.total == 0 {
-                if let Some(w) = folder_warning(&folder) {
-                    payload["folder_warning"] = json!(w);
-                }
-            }
+            attach_folder_warning_if_empty(&mut payload, &folder, outcome.total == 0);
             let text = serde_json::to_string_pretty(&payload)
                 .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".into());
 
@@ -856,21 +875,11 @@ fn tool_list_folder(args: &Value) -> Result<ToolOutput, (i32, String)> {
     let offset = usize_arg(args, "offset", 0, usize::MAX as u64)?;
     // 窗口必须能翻页：大目录的直接子项可以上千（实测 C:\Windows\System32
     // 有 4889 个），旧实现写死 500 条且没有 offset，第 501 项之后拿不到。
-    let max_results = u64_arg(args, "max_results", LIST_DEFAULT_MAX_RESULTS as u64)?;
-    if max_results == 0 || max_results > RESULT_WINDOW_MAX as u64 {
-        return Err((
-            INVALID_PARAMS,
-            format!(
-                "'max_results' must be between 1 and {}; received {}",
-                RESULT_WINDOW_MAX, max_results
-            ),
-        ));
-    }
+    let max_results = window_max_results(args, LIST_DEFAULT_MAX_RESULTS as u64, "")?;
     // 用「直接子项」范围（SearchScope::Children → parent:"<folder>"）：
     // 无排除项时 query 为空串，等价于列出该目录全部直接子项，不递归。
     // 超时同样可调：一个挂着离线共享的目录要等多久，调用方说了算
     // （原先写死 10 秒，与另外三个搜索类工具不对称）。
-    let max_results = max_results as usize;
     let timeout_ms = timeout_arg(args, 10_000)?;
     match plugin::search::search_in_folder(
         &folder,
@@ -884,15 +893,7 @@ fn tool_list_folder(args: &Value) -> Result<ToolOutput, (i32, String)> {
             let entries: Vec<Value> = outcome
                 .results
                 .iter()
-                .map(|r| {
-                    json!({
-                        "name": r.name,
-                        "kind": if r.is_folder { "folder" } else { "file" },
-                        "size": r.size,
-                        "modified": r.modified,
-                        "created": r.created,
-                    })
-                })
+                .map(|r| search_entry_json(r, false))
                 .collect();
             let returned = entries.len();
             let mut payload = json!({
@@ -905,11 +906,7 @@ fn tool_list_folder(args: &Value) -> Result<ToolOutput, (i32, String)> {
                 "truncated": outcome.offset + returned < outcome.total,
                 "items": entries,
             });
-            if outcome.total == 0 {
-                if let Some(w) = folder_warning(&folder) {
-                    payload["folder_warning"] = json!(w);
-                }
-            }
+            attach_folder_warning_if_empty(&mut payload, &folder, outcome.total == 0);
             let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
             Ok((content_text(&text), false))
         }
@@ -936,11 +933,7 @@ fn tool_count(args: &Value) -> Result<ToolOutput, (i32, String)> {
                 "exclude": excludes,
                 "count": n,
             });
-            if n == 0 {
-                if let Some(w) = folder_warning(&folder) {
-                    payload["folder_warning"] = json!(w);
-                }
-            }
+            attach_folder_warning_if_empty(&mut payload, &folder, n == 0);
             let text = serde_json::to_string(&payload)
                 .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".into());
             Ok((content_text(&text), false))
@@ -1288,7 +1281,7 @@ fn tool_grep(args: &Value) -> Result<ToolOutput, (i32, String)> {
                         .iter()
                         .map(|h| {
                             let mut item = json!({
-                                "path": h.path,
+                                "path": h.path.as_ref(),
                                 "line": h.line,
                                 "text": h.text,
                             });
@@ -1313,11 +1306,7 @@ fn tool_grep(args: &Value) -> Result<ToolOutput, (i32, String)> {
                 }
             }
             // 一个命中都没有时才探目录 —— 分得清「确实没有」与「路径不对」。
-            if o.files_with_matches == 0 {
-                if let Some(w) = folder_warning(&folder) {
-                    out["folder_warning"] = json!(w);
-                }
-            }
+            attach_folder_warning_if_empty(&mut out, &folder, o.files_with_matches == 0);
             let text = serde_json::to_string_pretty(&out)
                 .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".into());
             Ok((content_text(&text), false))
@@ -1448,9 +1437,7 @@ fn tool_folder_summary(args: &Value) -> Result<ToolOutput, (i32, String)> {
                 "top_extensions": top_exts,
             });
             if outcome.total == 0 {
-                if let Some(w) = folder_warning(&folder) {
-                    payload["folder_warning"] = json!(w);
-                }
+                attach_folder_warning_if_empty(&mut payload, &folder, true);
             }
             let text = serde_json::to_string_pretty(&payload)
                 .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".into());
@@ -1476,16 +1463,7 @@ fn tool_search_everywhere(args: &Value) -> Result<ToolOutput, (i32, String)> {
     let offset = usize_arg(args, "offset", 0, usize::MAX as u64)?;
     // 全局窗口与另外两个搜索工具同一套上限：0 不是「不限」而是写错
     // （与 read_file 的 max_lines 同一形态）。
-    let max_results = u64_arg(args, "max_results", 50)?;
-    if max_results == 0 || max_results > RESULT_WINDOW_MAX as u64 {
-        return Err((
-            INVALID_PARAMS,
-            format!(
-                "'max_results' must be between 1 and {}; received {}",
-                RESULT_WINDOW_MAX, max_results
-            ),
-        ));
-    }
+    let max_results = window_max_results(args, 50, "")?;
     let timeout_ms = timeout_arg(args, 10_000)?;
     let sort = sort_arg(args)?;
     let descending = bool_arg(args, "descending", false)?;
@@ -1513,27 +1491,12 @@ fn tool_search_everywhere(args: &Value) -> Result<ToolOutput, (i32, String)> {
         descending,
     };
 
-    match plugin::search::search_everywhere(
-        &query,
-        offset,
-        max_results as usize,
-        timeout_ms,
-        options,
-    ) {
+    match plugin::search::search_everywhere(&query, offset, max_results, timeout_ms, options) {
         Ok(outcome) => {
             let entries: Vec<Value> = outcome
                 .results
                 .iter()
-                .map(|r| {
-                    json!({
-                        "name": r.name,
-                        "path": r.path,
-                        "kind": if r.is_folder { "folder" } else { "file" },
-                        "size": r.size,
-                        "modified": r.modified,
-                        "created": r.created,
-                    })
-                })
+                .map(|r| search_entry_json(r, true))
                 .collect();
             let returned = entries.len();
             let text = serde_json::to_string_pretty(&json!({
@@ -1969,6 +1932,11 @@ mod tests {
         let e = sort_arg(&json!({ "sort": "bogus" })).unwrap_err();
         assert_eq!(e.0, INVALID_PARAMS);
         assert!(e.1.contains("modified"), "{}", e.1);
+        assert!(
+            e.1.contains("extension") && e.1.contains("accessed"),
+            "{}",
+            e.1
+        );
         let e = sort_arg(&json!({ "sort": 3 })).unwrap_err();
         assert_eq!(e.0, INVALID_PARAMS);
     }

@@ -507,6 +507,14 @@ fn ini_value(text: &str, key: &str) -> Option<String> {
 /// Everything.ini 的 Logs」→ `%LOCALAPPDATA%\Everything\Logs` →
 /// 「挨着 Everything.exe 的 Logs」的顺序，取第一个真实存在的目录。
 pub fn log_directory() -> PathBuf {
+    static CACHED: OnceLock<PathBuf> = OnceLock::new();
+    CACHED.get_or_init(resolve_log_directory).clone()
+}
+
+/// 首次解析日志目录：读 Everything.ini 的 `journal_log_directory` 并按
+/// 兜底顺序找存在的目录。结果缓存在 [`log_directory`] 里 —— 目录与 INI
+/// 路径在进程生命周期内固定，无需每次 index_changes 都重读 100+ KiB INI。
+fn resolve_log_directory() -> PathBuf {
     let ini = ini_candidates().into_iter().find(|p| p.is_file());
 
     if let Some(ini_path) = &ini {

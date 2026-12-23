@@ -345,8 +345,8 @@ ext:rs content:"db_query"
 - **每条结果带 `modified` / `created`**（修改 / 创建时间，ISO 8601 UTC，
   形如 `2026-09-23T11:18:31Z`；索引项没有该时间时为 `null`。Everything
   默认不索引创建时间，所以 `created` 常见为 `null`，`modified` 一般都有）。
-- **排序**：`sort` 取 `name`（默认）/ `path` / `size` / `modified` /
-  `created`，`descending: true` 反序。找「最近改动的文件」用
+- **排序**：`sort` 取 `name`（默认）/ `path` / `size` / `extension` /
+  `accessed` / `modified` / `created`，`descending: true` 反序。找「最近改动的文件」用
   `"sort": "modified", "descending": true`，「最大的文件」用
   `"sort": "size", "descending": true`。
 - **匹配开关**：`match_case`（区分大小写）、`match_whole_word`（全字）、
@@ -646,7 +646,7 @@ gitignore），常见做法：
 - **默认关闭，按三档全局搜索开关管控**（Everything 选项 → 插件 → MCP →
   全局搜索）：
   - **拒绝**（默认）：调用一律返回 `GLOBAL_SEARCH_DISABLED`（服务端硬闸门，
-    立即生效），其余七个工具照常（文件夹范围搜索 / 列表 / 计数 / 变更 / 读文件 / grep / 自诊断）。错误载荷里带开启方法，
+    立即生效），其余八个工具照常（文件夹范围搜索 / 列表 / 计数 / 变更 / 读文件 / grep / 自诊断 / 目录概览）。错误载荷里带开启方法，
     LLM 可以直接转告用户。
   - **审核**：调用放行，但工具被标注为「非只读 / 破坏性」（`destructiveHint:
     true`），客户端据此先弹权限确认框。注意注解在规范里是**不可信的提示** ——

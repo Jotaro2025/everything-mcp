@@ -128,18 +128,7 @@ pub fn normalize_folder(input: &str) -> Result<String, String> {
     if let Some(rest) = unified.strip_prefix("\\\\") {
         // UNC：保留前导双反斜杠，折叠其余连续反斜杠。
         let mut out = String::from("\\\\");
-        let mut prev_bs = true;
-        for c in rest.chars() {
-            if c == '\\' {
-                if !prev_bs {
-                    out.push('\\');
-                }
-                prev_bs = true;
-            } else {
-                out.push(c);
-                prev_bs = false;
-            }
-        }
+        out.push_str(&collapse_backslashes(rest, true));
         // 去尾斜杠，但至少保留 \\server\share 两段。
         while out.ends_with('\\') && out.len() > 2 {
             out.pop();
@@ -154,19 +143,7 @@ pub fn normalize_folder(input: &str) -> Result<String, String> {
     }
 
     // 普通路径：折叠连续反斜杠（LLM 常见的转义失误）。
-    let mut out = String::with_capacity(unified.len());
-    let mut prev_bs = false;
-    for c in unified.chars() {
-        if c == '\\' {
-            if !prev_bs {
-                out.push('\\');
-            }
-            prev_bs = true;
-        } else {
-            out.push(c);
-            prev_bs = false;
-        }
-    }
+    let mut out = collapse_backslashes(&unified, false);
     // 盘符校验：X: 开头。
     let bytes = out.as_bytes();
     if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
@@ -334,9 +311,15 @@ pub fn validate_global_pattern(pattern: &str) -> Result<String, String> {
 /// 只作用于 exclude，**不碰 pattern**：pattern 在 `match_regex` 下可能是正则，
 /// 把 `\\.` 折叠成 `\.` 会改变语义。
 pub fn normalize_exclude_term(term: &str) -> String {
-    let mut out = String::with_capacity(term.len());
-    let mut prev_bs = false;
-    for c in term.trim().chars() {
+    collapse_backslashes(term.trim(), false)
+}
+
+/// 折叠连续反斜杠（保留单个 `\`）；`prev_bs` 为初始「前一个是反斜杠」状态，
+/// UNC 路径的前导双反斜杠靠它保住。
+fn collapse_backslashes(s: &str, prev_bs_initial: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_bs = prev_bs_initial;
+    for c in s.chars() {
         if c == '\\' {
             if !prev_bs {
                 out.push('\\');

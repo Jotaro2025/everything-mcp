@@ -2,17 +2,22 @@
 
 Run with Python 3.10+: python tests/live_host.py
 The installed plugin must match Cargo.toml; override --expected-version for a baseline.
-No Everything settings are modified. Fixtures and JSON results stay in target/.
+By default no Everything settings are modified. --auth-token-test temporarily edits
+Plugins.ini and restarts the Everything UI process, restoring the original file in a
+finally block. Fixtures and JSON results stay in target/.
 """
 
 import argparse
 import concurrent.futures
+import csv
+import hashlib
 import http.client
 import json
 import os
 import re
 from pathlib import Path
 import socket
+import subprocess
 import time
 import uuid
 
@@ -34,6 +39,13 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--fixture-parent", type=Path, default=repo / "target",
                         help="Already indexed directory for isolated host tests")
+    parser.add_argument("--journal-timeout", type=float, default=75,
+                        help="Seconds to wait for journal events (0 skips the event test)")
+    parser.add_argument("--auth-token-test", action="store_true",
+                        help="Temporarily set mcp_auth_token and restart the Everything UI, then restore")
+    parser.add_argument("--everything-exe", type=Path,
+                        default=Path(r"C:\Program Files\Everything\Everything.exe"),
+                        help="Everything.exe used by --auth-token-test for -exit/restart")
     args = parser.parse_args()
     marker = "mcp-live-" + uuid.uuid4().hex[:12]
     root = (args.fixture_parent / marker).resolve()
@@ -337,6 +349,207 @@ def main():
                 return "journal disabled: actionable prerequisite error verified; events not tested"
             return f"journal enabled: {data['count']} fixture events observed"
         case("journal prerequisite / fixture-only query", journal)
+
+        def keep_alive():
+            connection = http.client.HTTPConnection("127.0.0.1", args.port, timeout=10)
+            try:
+                for request_id in (11, 12):
+                    connection.request("POST", "/",
+                        json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "ping"}),
+                        {"Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    data = json.loads(response.read())
+                    check(response.status == 200 and data.get("id") == request_id,
+                          f"{response.status} {data}")
+            finally:
+                connection.close()
+            return "two ping requests reused one HTTP/1.1 connection"
+        case("HTTP Keep-Alive connection reuse", keep_alive)
+
+        def chunked_expect():
+            payload = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}).encode()
+            chunk = f"{len(payload):X}\r\n".encode() + payload + b"\r\n0\r\n\r\n"
+            with socket.create_connection(("127.0.0.1", args.port), timeout=10) as stream:
+                stream.sendall((
+                    "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    "Expect: 100-continue\r\n"
+                    "Connection: close\r\n\r\n").encode())
+                buffer = b""
+                while b"\r\n\r\n" not in buffer:
+                    part = stream.recv(4096)
+                    if not part:
+                        break
+                    buffer += part
+                check(b"100 Continue" in buffer, repr(buffer[:200]))
+                stream.sendall(chunk)
+                while True:
+                    part = stream.recv(65536)
+                    if not part:
+                        break
+                    buffer += part
+            rest = buffer.split(b"\r\n\r\n", 1)[1]
+            status_line, _, body = rest.partition(b"\r\n\r\n")
+            check(b"200" in status_line, repr(status_line))
+            check(b'"id":7' in body or b'"id": 7' in body, repr(body[:300]))
+            return "chunked body with Expect: 100-continue returned 200"
+        case("HTTP chunked + Expect: 100-continue", chunked_expect)
+
+        def journal_events():
+            if args.journal_timeout <= 0:
+                return "skipped (--journal-timeout 0)"
+            jdir = root / "journal_events"
+            jdir.mkdir()
+            created = jdir / "probe.txt"
+            created.write_text("journal-one\n", encoding="utf-8")
+            time.sleep(1.1)
+            created.write_text("journal-one\njournal-two\n", encoding="utf-8")
+            renamed = jdir / "probe-renamed.txt"
+            created.rename(renamed)
+            renamed.unlink()
+            deadline = time.monotonic() + args.journal_timeout
+            last = None
+            while time.monotonic() < deadline:
+                output, data = tool("index_changes", {"path": str(jdir), "max_results": 100})
+                if not output.get("isError"):
+                    rows = data.get("changes", [])
+                    actions = {row.get("action") for row in rows}
+                    has_rename = any(row.get("action") == "renamed"
+                                     and str(row.get("new_path") or "").lower().endswith("probe-renamed.txt")
+                                     for row in rows)
+                    if {"created", "modified", "deleted"} <= actions and has_rename:
+                        return f"created/modified/renamed/deleted observed ({len(rows)} rows)"
+                    last = sorted(a for a in actions if a)
+                else:
+                    last = data
+                time.sleep(2)
+            raise AssertionError(f"journal events not observed within {args.journal_timeout}s: {last}")
+        case("journal created/modified/renamed/deleted events", journal_events)
+
+        def auth_token_live():
+            exe = args.everything_exe
+            plugins_ini = Path(os.environ["APPDATA"]) / "Everything" / "Plugins.ini"
+            check(exe.is_file(), f"Everything.exe not found: {exe}")
+            check(plugins_ini.is_file(), f"Plugins.ini not found: {plugins_ini}")
+            original = plugins_ini.read_bytes()
+            if original.startswith(b"\xff\xfe"):
+                text, encoding = original[2:].decode("utf-16-le"), "utf-16-le"
+            elif original.startswith(b"\xfe\xff"):
+                text, encoding = original[2:].decode("utf-16-be"), "utf-16-be"
+            else:
+                text, encoding = original.decode("utf-8-sig"), "utf-8"
+            if re.search(r"(?m)^mcp_auth_token=[ \t]*\S+", text):
+                return "skipped: mcp_auth_token already configured"
+
+            def encode_like(value):
+                if encoding == "utf-16-le":
+                    return b"\xff\xfe" + value.encode("utf-16-le")
+                if encoding == "utf-16-be":
+                    return b"\xfe\xff" + value.encode("utf-16-be")
+                return value.encode("utf-8")
+
+            def ui_pids():
+                output = subprocess.run(
+                    ["tasklist", "/FI", "IMAGENAME eq Everything.exe", "/FO", "CSV", "/NH"],
+                    capture_output=True, text=True, check=False).stdout
+                pids = []
+                for row in csv.reader(output.splitlines()):
+                    if len(row) >= 4 and row[0].lower() == "everything.exe" and row[3].strip() != "0":
+                        try:
+                            pids.append(int(row[1]))
+                        except ValueError:
+                            pass
+                return pids
+
+            def wait_port(up):
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.create_connection(("127.0.0.1", args.port), timeout=1):
+                            if up:
+                                return
+                    except OSError:
+                        if not up:
+                            return
+                    time.sleep(0.5)
+                raise AssertionError(f"port {args.port} did not become {'ready' if up else 'closed'}")
+
+            def stop_everything():
+                subprocess.run([str(exe), "-exit"], check=False)
+                wait_port(False)
+                deadline = time.monotonic() + 120
+                while time.monotonic() < deadline:
+                    if not ui_pids():
+                        return
+                    time.sleep(0.5)
+                raise AssertionError(f"Everything UI did not exit: {ui_pids()}")
+
+            def start_everything():
+                subprocess.Popen([str(exe)], close_fds=True)
+                wait_port(True)
+
+            token = "live-auth-" + uuid.uuid4().hex
+            stored = "sha256:" + hashlib.sha256(token.encode()).hexdigest()
+            newline = "\r\n" if "\r\n" in text else "\n"
+            lines = text.splitlines(keepends=True)
+            section = next((i for i, line in enumerate(lines)
+                            if line.strip().lower() == "[everything_mcp64.dll]"), None)
+            check(section is not None, "Plugins.ini has no [everything_mcp64.dll] section")
+            end = next((i for i in range(section + 1, len(lines))
+                        if lines[i].strip().startswith("[")), len(lines))
+            existing = [i for i in range(section + 1, end)
+                        if lines[i].lower().startswith("mcp_auth_token=")]
+            if existing:
+                lines[existing[0]] = f"mcp_auth_token={stored}{newline}"
+                for index in reversed(existing[1:]):
+                    del lines[index]
+            else:
+                if not lines[section].endswith(("\n", "\r")):
+                    lines[section] += newline
+                lines.insert(section + 1, f"mcp_auth_token={stored}{newline}")
+            changed = "".join(lines)
+
+            try:
+                stop_everything()
+                plugins_ini.write_bytes(encode_like(changed))
+                start_everything()
+                status, _, _ = rpc("ping")
+                check(status == 401, f"unauthenticated ping returned {status}")
+                status, headers, _ = rpc("ping", headers={"Authorization": "Bearer wrong"})
+                check(status == 401, f"wrong token returned {status}")
+                status, _, data = rpc("ping", headers={"Authorization": f"Bearer {token}"})
+                check(status == 200 and data.get("id") == 1, f"valid token: {status} {data}")
+                status, _, result = rpc("tools/call", {"name": "server_diagnostics", "arguments": {}},
+                                        headers={"Authorization": f"Bearer {token}"})
+                check(status == 200, f"diagnostics: {status}")
+                diagnostics = json.loads(result["result"]["content"][0]["text"])
+                check(diagnostics.get("server", {}).get("auth_enabled") is True,
+                      f"auth_enabled: {diagnostics.get('server', {}).get('auth_enabled')}")
+                stop_everything()
+                persisted = plugins_ini.read_bytes()
+                if persisted.startswith(b"\xff\xfe"):
+                    persisted_text = persisted[2:].decode("utf-16-le")
+                elif persisted.startswith(b"\xfe\xff"):
+                    persisted_text = persisted[2:].decode("utf-16-be")
+                else:
+                    persisted_text = persisted.decode("utf-8-sig")
+                check(token not in persisted_text, "plaintext token was written to Plugins.ini")
+                check(stored in persisted_text, "hashed token missing from Plugins.ini")
+            finally:
+                if ui_pids():
+                    try:
+                        stop_everything()
+                    except Exception:
+                        pass
+                plugins_ini.write_bytes(original)
+                if not ui_pids():
+                    start_everything()
+            status, _, _ = rpc("ping")
+            check(status == 200, f"unauth ping after restore returned {status}")
+            return "401 without/wrong token, 200 + auth_enabled with Bearer, hash only on disk, restored"
+        if args.auth_token_test:
+            case("bearer auth live (temporary config + restart + restore)", auth_token_live)
 
     root.mkdir(parents=True, exist_ok=True)
     destination = args.output or root / "report.json"

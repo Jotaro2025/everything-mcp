@@ -196,6 +196,18 @@ impl SortKey {
         }
     }
 
+    /// 是否需要关闭 Everything 的 fast_sort_only（传 0 走完整排序）。
+    ///
+    /// 实测（Everything 1.5）：fast_sort_only=1 时只有 name/path/size/
+    /// modified 这类快速排序键按指定方向生效，extension/created/accessed
+    /// 会忽略 descending 或退回自然序；这三者必须传 0 才能得到正确顺序。
+    pub fn requires_full_sort(self) -> bool {
+        matches!(
+            self,
+            SortKey::Extension | SortKey::DateCreated | SortKey::DateAccessed
+        )
+    }
+
     /// 规范名（回显给调用方用）。
     pub fn as_str(self) -> &'static str {
         match self {
@@ -962,6 +974,8 @@ unsafe extern "system" fn run_search_on_main(ctx: *mut core::ffi::c_void) {
     }
     // db_query_search2 的 sort_ascending：1 = 升序，0 = 降序。
     let sort_ascending = if opts.descending { 0 } else { 1 };
+    // 非快速排序键必须关闭 fast_sort_only，否则 descending 方向被忽略。
+    let fast_sort_only = i32::from(!opts.sort.requires_full_sort());
 
     if super::diag::verbose_enabled() {
         super::diag::verbose(&format!(
@@ -1006,7 +1020,7 @@ unsafe extern "system" fn run_search_on_main(ctx: *mut core::ffi::c_void) {
             core::ptr::null(),
             0,
             -1,
-            0, // fast_sort_only=0：extension/accessed 等非快速排序键需要完整排序
+            fast_sort_only, // fast_sort_only：快速键用 1，extension/created/accessed 用 0
             sort_property,
             sort_ascending, // sort_property_type / ascending（不能是 NULL）
             core::ptr::null(),
@@ -1835,5 +1849,21 @@ mod tests {
             SortKey::DateAccessed.property_type(),
             PROPERTY_TYPE_DATE_ACCESSED
         );
+        // fast_sort_only 只能对快速排序键开；非快速键必须走完整排序。
+        for fast in [
+            SortKey::Name,
+            SortKey::Path,
+            SortKey::Size,
+            SortKey::DateModified,
+        ] {
+            assert!(!fast.requires_full_sort(), "{fast:?}");
+        }
+        for slow in [
+            SortKey::Extension,
+            SortKey::DateCreated,
+            SortKey::DateAccessed,
+        ] {
+            assert!(slow.requires_full_sort(), "{slow:?}");
+        }
     }
 }
