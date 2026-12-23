@@ -7,7 +7,7 @@
 一个 Everything 1.5 的进程内插件，把 Everything 的文件搜索能力以 **MCP**（Model
 Context Protocol）接口暴露给 LLM（如 Claude Desktop、Cursor 等）使用。
 
-**当前版本 1.6.0**，安装包从
+**当前版本 1.6.1**，安装包从
 [GitHub Releases](https://github.com/Jotaro2025/everything-mcp/releases) 下载
 （x64 / x86 两个 `setup.exe`，见「通过安装包部署」）。需要 Everything 1.5
 （插件 API）；仓库未声明更细的最低小版本，开发与实测基于 1.5.0.1422b，
@@ -190,8 +190,8 @@ powershell -ExecutionPolicy Bypass -File build-installers.ps1
 
 | 安装包                              | 架构 | 内嵌插件 dll           |
 | ----------------------------------- | ---- | ---------------------- |
-| `everything-mcp-1.6.0-x64-setup.exe` | x64  | `everything_mcp64.dll` |
-| `everything-mcp-1.6.0-x86-setup.exe` | x86  | `everything_mcp32.dll` |
+| `everything-mcp-1.6.1-x64-setup.exe` | x64  | `everything_mcp64.dll` |
+| `everything-mcp-1.6.1-x86-setup.exe` | x86  | `everything_mcp32.dll` |
 
 安装：运行对应架构的安装包 → Everything 弹出「设置插件」对话框 → 点「安装」。
 两个安装包可以一起分发，`Plugins\` 下 `everything_mcp64.dll` 与

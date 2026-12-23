@@ -7,7 +7,7 @@
 An in-process plugin for Everything 1.5 that exposes Everything's file search as
 an **MCP (Model Context Protocol)** server for LLMs (Claude Desktop, Cursor, …).
 
-**Current version 1.6.0** — download the installers from
+**Current version 1.6.1** — download the installers from
 [GitHub Releases](https://github.com/Jotaro2025/everything-mcp/releases)
 (x64 / x86 `setup.exe`; see "Deploying via the installer"). Requires
 Everything 1.5 (plugin API); no finer minimum build is declared — development
@@ -212,8 +212,8 @@ Outputs (in `installer\dist\`):
 
 | Installer                            | Arch | Embedded plugin dll   |
 | ------------------------------------ | ---- | --------------------- |
-| `everything-mcp-1.6.0-x64-setup.exe` | x64  | `everything_mcp64.dll` |
-| `everything-mcp-1.6.0-x86-setup.exe` | x86  | `everything_mcp32.dll` |
+| `everything-mcp-1.6.1-x64-setup.exe` | x64  | `everything_mcp64.dll` |
+| `everything-mcp-1.6.1-x86-setup.exe` | x86  | `everything_mcp32.dll` |
 
 To install, run the installer for your architecture; Everything then shows its
 "Setup Plugin" dialog, where you click Install. Both installers can be

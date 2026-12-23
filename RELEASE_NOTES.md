@@ -1,18 +1,22 @@
-# Unreleased (post-v1.6.0)
+# v1.6.1 更新说明 / Release Notes
 
 ## 中文
 
-- **MCP 协议与安全增强**：支持 `notifications/cancelled` 协同取消在途工具请求；新增可选的 `mcp_auth_token`（`Plugins.ini`）Bearer 鉴权（返回 `401 Unauthorized` + `WWW-Authenticate: Bearer`，`server_diagnostics` 回显 `auth_enabled`）。
+- **MCP 协议与安全增强**：支持 `notifications/cancelled` 协同取消在途工具请求；新增可选的 `mcp_auth_token`（`Plugins.ini`）Bearer 鉴权（返回 `401 Unauthorized` + `WWW-Authenticate: Bearer`，`server_diagnostics` 回显 `auth_enabled`）；拒绝查询与读取路径中的 ADS / 设备命名空间 / UNC 直读拼写，token 改为哈希存储。
 - **工具能力扩展**：新增 `folder_summary` 工具（按扩展名、文件/目录数、总大小与最新修改时间汇总目录）；`read_file` 新增 `char_offset` 支持超长单行分段读取；`search_in_folder` / `search_everywhere` 新增 `extension` 与 `accessed` 排序键。
+- **排序修复**：`db_query_search2` 的 `fast_sort_only` 改为 `0`，修复 `extension` / `created` / `accessed` 排序忽略 `descending` 方向的问题。
 - **性能与传输优化**：包含 `read_file_tail` 环形缓冲、`grep` 并行预取与 HTTP chunked / `Expect: 100-continue` 支持，并补充轻量性能回归测试。
 - **文档同步**：更新 `README.md` 与 `README.en.md` 中关于 HTTP Keep-Alive、chunked、5 个 MCP 协议版本与鉴权边界的说明。
 
 ## English
 
-- **MCP Protocol & Security**: Added `notifications/cancelled` cooperative cancellation for in-flight tool calls and optional `mcp_auth_token` (`Plugins.ini`) Bearer authentication (`401 Unauthorized` + `WWW-Authenticate: Bearer`, reflected as `auth_enabled` in `server_diagnostics`).
+- **MCP Protocol & Security**: Added `notifications/cancelled` cooperative cancellation for in-flight tool calls and optional `mcp_auth_token` (`Plugins.ini`) Bearer authentication (`401 Unauthorized` + `WWW-Authenticate: Bearer`, reflected as `auth_enabled` in `server_diagnostics`); rejected ADS / device-namespace / direct-UNC spellings in query and read paths, and stored tokens as hashes.
 - **Tool Enhancements**: Added `folder_summary` (directory overview by extension, counts, total bytes, and newest modified time); added `char_offset` to `read_file` for paging overlong lines; added `extension` and `accessed` sort keys to `search_in_folder` / `search_everywhere`.
+- **Sort fix**: Set `fast_sort_only` to `0` in `db_query_search2`, fixing `extension` / `created` / `accessed` sorts ignoring the `descending` direction.
 - **Performance & Transport**: Includes `read_file_tail` ring buffer, `grep` parallel prefetch, HTTP chunked / `Expect: 100-continue`, and performance regression tests.
 - **Docs**: Synced `README.md` and `README.en.md` with HTTP Keep-Alive, chunked encoding, all 5 MCP protocol versions, and auth configuration.
+
+**Full Changelog**: https://github.com/Jotaro2025/everything-mcp/compare/v1.6.0...v1.6.1
 
 ---
 

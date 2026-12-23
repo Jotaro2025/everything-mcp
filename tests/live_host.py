@@ -9,6 +9,7 @@ import argparse
 import concurrent.futures
 import http.client
 import json
+import os
 import re
 from pathlib import Path
 import socket
@@ -177,6 +178,75 @@ def main():
             return "sensitive, binary and oversized candidates skipped; sniff reads charged"
         case("grep skipped files and read accounting", skipped_files)
 
+        def summary():
+            data = success("folder_summary", {**folder, "top_extensions": 5})
+            check(data["files_count"] >= 5 and data["folders_count"] >= 2, str(data))
+            check(data["total_file_bytes"] > 0, str(data))
+            exts = {e["extension"]: e for e in data["top_extensions"]}
+            check(".txt" in exts and exts[".txt"]["count"] >= 5, str(exts))
+            return "folder_summary counts, bytes and top extensions"
+        case("folder_summary", summary)
+
+        def sort_and_longline():
+            sort_dir = root / "sort_fixtures"
+            sort_dir.mkdir()
+            (sort_dir / "long.log").write_text(
+                "A" * 20000 + "MIDDLEMARK" + "B" * 20000 + "\n", encoding="utf-8")
+            base = time.time() - 300
+            for i, name in enumerate(["a.zzz", "m.bbb", "z.aaa"]):
+                p = sort_dir / name
+                p.write_text("x", encoding="utf-8")
+                os.utime(p, (base + i * 100, base + i * 100))
+            sort_folder = {"folder": str(sort_dir)}
+            deadline = time.monotonic() + args.index_timeout
+            while time.monotonic() < deadline:
+                try:
+                    if success("count", {**sort_folder, "pattern": "ext:zzz;bbb;aaa"})["count"] == 3:
+                        break
+                except (AssertionError, OSError):
+                    pass
+                time.sleep(0.25)
+            else:
+                raise AssertionError("sort fixtures were not indexed")
+
+            def ordered(sort, descending):
+                data = success("search_in_folder", {**sort_folder,
+                    "pattern": "ext:zzz;bbb;aaa", "sort": sort, "descending": descending})
+                return [r["name"] for r in data["results"]]
+
+            check(ordered("extension", False) == ["z.aaa", "m.bbb", "a.zzz"], "extension ascending")
+            check(ordered("extension", True) == ["a.zzz", "m.bbb", "z.aaa"], "extension descending")
+            check(ordered("accessed", False) == ["a.zzz", "m.bbb", "z.aaa"], "accessed ascending")
+            check(ordered("accessed", True) == ["z.aaa", "m.bbb", "a.zzz"], "accessed descending")
+            output, meta = tool("read_file", {"path": str(sort_dir / "long.log"), "max_lines": 1})
+            check(not output.get("isError") and meta["clipped_lines"] == 1, str(meta))
+            output, meta = tool("read_file", {"path": str(sort_dir / "long.log"),
+                "max_lines": 1, "char_offset": 20000})
+            check(not output.get("isError") and meta["char_offset"] == 20000, str(meta))
+            check(output["content"][1]["text"].startswith("MIDDLEMARK"), str(output)[:300])
+            return "extension/accessed sort both directions and char_offset paging"
+        case("extension/accessed sort and read_file char_offset", sort_and_longline)
+
+        def hardened_paths():
+            for arguments, needle in [
+                ({"folder": r"C:\proj::$DATA", "pattern": "*"}, "alternate-data-stream"),
+                ({"folder": r"\\.\pipe\evil", "pattern": "*"}, "device"),
+                ({"folder": r"\\server\share:stream", "pattern": "*"}, "alternate-data-stream"),
+            ]:
+                _, _, resp = rpc("tools/call", {"name": "search_in_folder", "arguments": arguments})
+                msg = json.dumps(resp, ensure_ascii=False)
+                check("error" in resp or resp.get("result", {}).get("isError"), msg)
+                check(needle in msg, msg)
+            for path, needle in [(r"C:\proj\.env::$DATA", "alternate-data-stream"),
+                                 (r"\\server\share\file.txt", "UNC"),
+                                 (r"C:\x\CON", "reserved")]:
+                _, _, resp = rpc("tools/call", {"name": "read_file", "arguments": {"path": path}})
+                msg = json.dumps(resp, ensure_ascii=False)
+                check("error" in resp or resp.get("result", {}).get("isError"), msg)
+                check(needle.lower() in msg.lower(), msg)
+            return "ADS/device/UNC/reserved names rejected before reaching the host"
+        case("ADS / device / UNC path hardening", hardened_paths)
+
         def global_search():
             data = success("search_everywhere", {"pattern": f'path:"{marker}" ext:txt'})
             check(data.get("total") == 5, str(data))
@@ -200,7 +270,8 @@ def main():
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28"}},
                 {"MCP-Protocol-Version": "2026-07-28"})
             check(status == 200 and result["result"]["resultType"] == "complete", str(result))
-            check(len(result["result"]["tools"]) == 8, "tool count")
+            tools = {t["name"] for t in result["result"]["tools"]}
+            check(len(tools) == 9 and "folder_summary" in tools, f"tool count: {sorted(tools)}")
             versions = rpc("server/discover", {"_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28"}},
                 {"MCP-Protocol-Version": "2026-07-28"})[2]["result"]["supportedVersions"]

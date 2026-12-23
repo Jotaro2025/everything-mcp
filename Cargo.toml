@@ -1,6 +1,6 @@
 [package]
 name = "everything_mcp"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 # MSRV：代码用了 slice::as_chunks（1.88 稳定）等较新 API。
 rust-version = "1.88"

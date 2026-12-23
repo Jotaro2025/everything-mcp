@@ -1006,7 +1006,7 @@ unsafe extern "system" fn run_search_on_main(ctx: *mut core::ffi::c_void) {
             core::ptr::null(),
             0,
             -1,
-            1, // filter_sort / asc / view / fast_sort_only
+            0, // fast_sort_only=0：extension/accessed 等非快速排序键需要完整排序
             sort_property,
             sort_ascending, // sort_property_type / ascending（不能是 NULL）
             core::ptr::null(),
